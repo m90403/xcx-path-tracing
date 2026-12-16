@@ -1,0 +1,412 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "rt_geometry_indices.glsl"
+#include "rt_material_layers.glsl"
+#include "rt_prefix_scan.glsl"
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_opacity_micromap : require
+layout(local_size_x=64) in;
+struct Ray { vec4 origin,direction,dx_origin,dx_direction,dy_origin,dy_direction;uvec4 identity; };
+#include "rt_ray_draw.glsl"
+struct Hit { vec4 barycentrics[4];uvec4 identity; };
+struct Result { Hit hit;vec4 position,normal;uvec4 state; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Rays { Ray values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) buffer Results { Result values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) buffer Batches { uvec4 values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) writeonly buffer Hits { Hit values[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer Position { float x,y,z; };
+layout(buffer_reference,std430,buffer_reference_align=16) buffer Materials { uvec4 values[][9]; };
+#include "rt_candidate_mask.glsl"
+layout(buffer_reference,std430,buffer_reference_align=16) buffer CompactRays { uvec4 command;uint indices[]; };
+layout(set=0,binding=0) uniform accelerationStructureEXT scene;
+layout(push_constant) uniform Parameters {
+    uint64_t rays,instances,draws,results,batches,hits;
+    uint count,instance_count,draw_count,material_count;
+    uint stage,mask,geometry_count,caster_filter;
+    uint64_t materials,resolved_materials;
+    uint64_t layers;uint layer_capacity,layer_reserved;
+    uint64_t candidates;uint candidate_words,candidate_reserved;
+    uint64_t work;uint work_scale,work_reserved;
+} pc;
+// A single unified bank needs only dense slot zero. The host supplies the
+// original compact buffer and indirect limit in otherwise unused fields.
+const uint RT_RAY_QUEUE_FUSE_COMPACT=16384u;
+void appendUnifiedRay(uint index) {
+    CompactRays compact=CompactRays(pc.materials);
+    uint item=atomicAdd(compact.command.w,1u);
+    compact.indices[item]=index;
+    uint slots=min(item+1u,pc.work_reserved);
+    atomicMax(compact.command.x,slots/8u+uint(slots%8u!=0u));
+}
+bool finite3(vec3 v) { return !any(isnan(v)) && !any(isinf(v)); }
+vec3 vertex(Instance instance,uint index,mat4x3 model) {
+    Position p=Position(instance.positions+uint64_t(index)*uint64_t(instance.stride));
+    return model*vec4(p.x,p.y,p.z,1);
+}
+vec3 planeBary(vec3 origin,vec3 direction,vec3 a,vec3 e1,vec3 e2,vec3 normal,vec3 fallback) {
+    float denominator=dot(normal,direction);
+    if (abs(denominator)<1e-20) return fallback;
+    vec3 point=origin+direction*(dot(normal,a-origin)/denominator)-a;
+    float aa=dot(e1,e1),ab=dot(e1,e2),bb=dot(e2,e2),det=aa*bb-ab*ab;
+    if (!(abs(det)>1e-30)) return fallback;
+    float x=(dot(point,e1)*bb-dot(point,e2)*ab)/det;
+    float y=(dot(point,e2)*aa-dot(point,e1)*ab)/det;
+    vec3 bary=vec3(1-x-y,x,y);return finite3(bary)?bary:fallback;
+}
+void main() {
+    uint index=gl_GlobalInvocationID.x;Batches batches=Batches(pc.batches);
+    uint64_t work=pc.work!=0ul?pc.work:(pc.candidate_reserved&512u)!=0u?pc.resolved_materials:0ul;
+    uint rayCount=work!=0ul?uint(min(uint64_t(pc.count),uint64_t(CompactRays(work).command.w)*max(pc.work_scale,1u))):pc.count;
+    // Group colour jobs by native program; preserve original sorted slots.
+    if (pc.stage>=9 && pc.stage<=15) {
+        CandidateMask map=CandidateMask(pc.resolved_materials);
+        CandidateMask target=CandidateMask(pc.materials);
+        uint offsets=pc.material_count*4u,jobs=pc.material_count*5u;
+        uint packed=jobs+pc.layer_reserved*2u;
+        bool coherentOrder=(pc.candidate_reserved&2048u)!=0u;
+        // An empty coverage tile must publish zero commands, but it does not
+        // need histogram/prefix/scatter work. Clear both generated and legacy
+        // indirect streams so a previously populated tile cannot be replayed.
+        if (rayCount==0u) {
+            if (pc.stage==9) {
+                if(index<pc.material_count)for(uint k=0u;k<4u;k++)target.words[index*4u+k]=(k==1u || k==2u)?1u:0u;
+                if(pc.layers!=0ul && index<pc.layer_capacity)CandidateMask(pc.hits).words[index*4u]=0u;
+            } else if(pc.stage==15 && index<pc.material_count) {
+                for(uint k=0u;k<4u;k++)target.words[packed+index*4u+k]=(k==1u || k==2u)?1u:0u;
+            }
+            return;
+        }
+        if (pc.stage==9) {
+            if(index<pc.material_count) {
+                for(uint k=0u;k<4u;k++)target.words[index*4u+k]=(k==1u || k==2u)?1u:0u;
+            }
+            if(pc.layers!=0ul && index<pc.layer_capacity)CandidateMask(pc.hits).words[index*4u]=0u;
+        } else if(pc.stage==11) {
+            if(index>=pc.material_count)return;
+            uint group=map.words[index*2u];
+            // Whole quads keep their original output slots. Their order inside
+            // a program is immaterial; native resource side effects are rejected.
+            uint offset=atomicAdd(target.words[group*4u],batches.values[index].x);
+            if(!coherentOrder)target.words[offsets+index]=offset;
+        } else if(pc.stage==12) {
+            uint batch=index<pc.material_count && coherentOrder?map.words[pc.material_count*2u+index]:index;
+            uint total,n=index<pc.material_count?(coherentOrder?batches.values[batch].x:target.words[index*4u]):0u;
+            uint prefix=rtExclusive64(n,total);
+            if(index<pc.material_count)target.words[coherentOrder?offsets+batch:index*4u+3u]=prefix;
+            if(gl_LocalInvocationIndex==0u)target.words[packed+gl_WorkGroupID.x*4u+1u]=total;
+        } else if(pc.stage==13) {
+            // Block totals are small. One group scans them in bounded chunks;
+            // no single invocation walks all material records or emits all jobs.
+            uint blocks=(pc.material_count+63u)/64u,carry=0u;
+            for(uint first=0u;first<blocks;first+=64u) {
+                uint at=first+gl_LocalInvocationIndex,total;
+                uint value=at<blocks?target.words[packed+at*4u+1u]:0u;
+                uint prefix=rtExclusive64(value,total);
+                if(at<blocks)target.words[packed+at*4u+1u]=carry+prefix;
+                carry+=total;
+            }
+        } else if(pc.stage==14) {
+            if(index<pc.material_count) {
+                uint dst=coherentOrder?offsets+map.words[pc.material_count*2u+index]:index*4u+3u;
+                target.words[dst]+=target.words[packed+(index/64u)*4u+1u];
+            }
+        } else if(pc.stage==15) {
+            if(index>=pc.material_count)return;
+            uint n=target.words[index*4u];
+            if(coherentOrder) {
+                uint head=map.words[pc.material_count*3u+index];
+                target.words[index*4u+3u]=head<pc.material_count?target.words[offsets+head]:0u;
+            } else target.words[offsets+index]+=target.words[map.words[index*2u]*4u+3u];
+            target.words[packed+index*4u]=(n+7u)/8u;target.words[packed+index*4u+1u]=1u;
+            target.words[packed+index*4u+2u]=1u;target.words[packed+index*4u+3u]=target.words[index*4u+3u];
+            if(pc.layers!=0ul && n!=0u) {
+                CandidateMask metadata=CandidateMask(pc.layers),stream=CandidateMask(pc.hits);
+                uint group=metadata.words[index*4u];
+                if(group<pc.layer_capacity) {
+                    uint slot=atomicAdd(stream.words[group*4u],1u);
+                    bool nv=(pc.candidate_reserved&256u)!=0u;
+                    uint base=pc.layer_capacity*4u+(metadata.words[index*4u+1u]+slot)*(nv?8u:6u);
+                    stream.words[base]=metadata.words[index*4u+2u];
+                    if(nv){stream.words[base+1u]=metadata.words[index*4u+3u];base++;}
+                    stream.words[base+1u]=index;stream.words[base+2u]=1u;
+                    stream.words[base+3u]=(n+7u)/8u;stream.words[base+4u]=1u;stream.words[base+5u]=1u;
+                }
+            }
+        } else {
+            if(index>=rayCount)return;
+            Result result=Results(pc.results).values[index];
+            if(result.state.x!=1u || result.state.w>=pc.material_count || result.state.z>=pc.count)return;
+            uint slot=target.words[offsets+result.state.w]+result.state.y;
+            if(slot>=pc.layer_reserved)return;
+            target.words[jobs+slot*2u]=result.state.z;
+            target.words[jobs+slot*2u+1u]=map.words[result.state.w*2u+1u];
+        }
+        return;
+    }
+    // Build every material's work list together. Each dense slot owns enough
+    // space for every ray, so neither atomics nor unusual overlap drop work.
+    // Alignment also keeps each header a legal indirect-dispatch address.
+    if (pc.stage==7 || pc.stage==8) {
+        uint64_t stride=(uint64_t(pc.count)*4ul+31ul)&~15ul;
+        if (pc.stage==7) {
+            if (index<pc.layer_reserved)
+                CompactRays(pc.materials+uint64_t(index)*stride).command=uvec4(0,1,1,0);
+            return;
+        }
+        if (index>=rayCount) return;
+        if ((pc.candidate_reserved&2u)!=0u && Results(pc.results).values[index].state.x!=0u) return;
+        uint base=rtCandidateBase(pc.candidates,pc.candidate_reserved)+index*pc.candidate_words;
+        for (uint word=0u;word<pc.candidate_words;word++) {
+            uint bits=CandidateMask(pc.candidates).words[base+word];
+            while (bits!=0u) {
+                uint slot=word*32u+uint(findLSB(bits));bits&=bits-1u;
+                if (slot>=pc.layer_reserved) continue;
+                CompactRays compact=CompactRays(pc.materials+uint64_t(slot)*stride);
+                uint item=atomicAdd(compact.command.w,1u);
+                compact.indices[item]=index;
+                uint slots=min(item+1u,pc.geometry_count);
+                atomicMax(compact.command.x,slots/8u+uint(slots%8u!=0u));
+            }
+        }
+        return;
+    }
+    if (pc.stage==5) {
+        if (index==0u) CompactRays(pc.materials).command=uvec4(0,1,1,0);
+        return;
+    }
+    if (pc.stage==6) {
+        if (index>=rayCount) return;
+        if (!rtCandidateContains(pc.candidates,pc.candidate_reserved,pc.candidate_words,index,pc.layer_reserved)) return;
+        if ((pc.candidate_reserved&2u)!=0u && Results(pc.results).values[index].state.x!=0u) return;
+        CompactRays compact=CompactRays(pc.materials);
+        uint slot=atomicAdd(compact.command.w,1u);
+        compact.indices[slot]=index;
+        uint slots=min(slot+1u,pc.geometry_count);
+        atomicMax(compact.command.x,slots/8u+uint(slots%8u!=0u));
+        return;
+    }
+    bool fusedCompact=(pc.candidate_reserved&RT_RAY_QUEUE_FUSE_COMPACT)!=0u;
+    if (pc.stage==0) {
+        // This stage is dispatched even if the GPU work count is zero.
+        if(fusedCompact && index==0u) CompactRays(pc.materials).command=uvec4(0,1,1,0);
+        if ((pc.candidate_reserved&1024u)!=0u) {
+            if(index==0u) {
+                uint packed=pc.material_count*5u+pc.layer_reserved*2u;
+                CandidateMask target=CandidateMask(pc.materials);
+                for(uint k=0u;k<4u;k++) {
+                    target.words[pc.work_reserved*4u+k]=(k==1u || k==2u)?1u:0u;
+                    target.words[packed+pc.work_reserved*4u+k]=(k==1u || k==2u)?1u:0u;
+                }
+            }
+            return;
+        }
+        if (index<pc.material_count) batches.values[index]=uvec4(0,1,1,0);
+        if (rayCount==0u) {
+            if((pc.candidate_reserved&9u)!=0u && index<pc.material_count)batches.values[pc.material_count+index]=uvec4(0,1,1,0);
+            if((pc.candidate_reserved&32u)!=0u && index==0u)batches.values[pc.material_count*2u]=uvec4(0,1,1,0);
+        }
+        return;
+    }
+    if (pc.stage==2) {
+        if (index!=0 || rayCount==0u) return;
+        uint first=0;
+        for (uint i=0;i<pc.material_count;i++) {
+            uvec4 batch=batches.values[i];batch.w=first;first+=batch.x;batches.values[i]=batch;
+            // Optional diagnostic stream: a zero-hit batch launches one quad
+            // that exits before any output access. Keep true counts/prefixes.
+            if ((pc.candidate_reserved&9u)!=0u) {
+                if ((pc.candidate_reserved&8u)!=0u) batch.x=batch.x/8u+uint(batch.x%8u!=0u);
+                if ((pc.candidate_reserved&1u)!=0u) batch.x=max(batch.x,1u);
+                batches.values[pc.material_count+i]=batch;
+            }
+        }
+        // The sorted hit prefix is the only material input domain. Publish a
+        // bounded gather command after it; miss slots are never consumed.
+        if ((pc.candidate_reserved&32u)!=0u) {
+            uint valid=min(first,pc.count);
+            batches.values[pc.material_count*2u]=uvec4((valid+15u)/16u,1u,1u,valid);
+        }
+        return;
+    }
+    if (index>=rayCount) return;
+    Results results=Results(pc.results);Hits hits=Hits(pc.hits);
+    if (pc.stage==4) {
+        Result result=results.values[index];if (result.state.x!=1 || result.state.z>=pc.count) return;
+        uint stride=(pc.candidate_reserved&128u)!=0u?1u:4u;
+        for (uint i=0;i<9;i++) Materials(pc.resolved_materials).values[index][i]=Materials(pc.materials).values[result.state.z*stride][i];
+        results.values[index].state.z=index;return;
+    }
+    if (pc.stage==3) {
+        Result result=results.values[index];
+        if (result.state.x!=1) return;
+        uint slot=batches.values[result.state.w].w+result.state.y;
+        if (slot>=pc.count) return; // protects the shared arrays even if a producer is misconfigured
+        hits.values[slot]=result.hit;results.values[index].state.z=slot;return;
+    }
+    bool cacheEnabled=pc.candidates!=0ul && (pc.candidate_reserved&RT_CANDIDATE_CACHE_FLAG)!=0u;
+    // The tracing invocation owns this mask row. Clearing here makes reset
+    // proportional to live rays and avoids a capacity-sized metadata dispatch.
+    bool hasUnifiedCandidate=false;
+    if (pc.candidates!=0ul && !fusedCompact)
+        for (uint i=0u;i<pc.candidate_words;i++) CandidateMask(pc.candidates).words[rtCandidateBase(pc.candidates,pc.candidate_reserved)+index*pc.candidate_words+i]=0u;
+    if(cacheEnabled)rtCandidateCache(pc.candidates,pc.candidate_reserved,pc.candidate_words,pc.count,index).header=uvec4(0);
+    Hit empty;for (uint i=0;i<4;i++) empty.barycentrics[i]=vec4(0);
+    if (pc.layers!=0ul) rtLayers(pc.layers,index,pc.layer_capacity).header=uvec4(0);
+    empty.identity=uvec4(0xffffffffu);
+    // Indexed gather consumes only slots published for known materials.
+    if((pc.candidate_reserved&(2u|8192u))==0u)hits.values[index]=empty;
+    Result result;result.hit=empty;result.position=result.normal=vec4(0);result.state=uvec4(0);
+    // Visibility queues publish only state.x. Misses with cutout candidates
+    // are retraced with the ray's own extent and never read hit attributes.
+    bool visibility=(pc.candidate_reserved&2u)!=0u;
+    Ray ray=Rays(pc.rays).values[index];
+    if (!finite3(ray.origin.xyz) || !finite3(ray.direction.xyz) || !(dot(ray.direction.xyz,ray.direction.xyz)>0) ||
+        isnan(ray.origin.w) || isinf(ray.origin.w) || !(ray.origin.w>ray.direction.w) || !(ray.direction.w>=0)) {
+        if(visibility)results.values[index].state.x=3u;
+        else { result.state.x=3;results.values[index]=result; }
+        return;
+    }
+    rayQueryEXT query;
+    // Defer known cutouts to the original-material traversal kernels. Unknown
+    // opaque geometry remains an occluder and reports its missing material.
+    bool hardwareOpacity=(pc.candidate_reserved&4u)!=0u;
+    uint flags=hardwareOpacity?0u:gl_RayFlagsNoOpaqueEXT;
+    uint mask=pc.mask;
+    if (hardwareOpacity) mask&=(pc.caster_filter==1u?32u:pc.caster_filter==2u?16u:48u)|64u;
+    // Bit 64: what the original keeps out of its shadow map (grass). A shadow ray passes it.
+    if (visibility) mask&=~64u;
+    if (visibility) flags|=gl_RayFlagsTerminateOnFirstHitEXT;
+    // A bounce ray of a wide lobe (dx_direction.w 1, rt_native_rays.comp) reads an outline cell of a micromap
+    // as its majority (unknown-opaque or unknown-transparent, rtBakeStore): the lobe averages over many cells, so
+    // the cut-out program need not decide each one. Narrow reflections and shadow rays keep the exact outline.
+    if (hardwareOpacity && !visibility && ray.dx_direction.w==1.0) flags|=gl_RayFlagsForceOpacityMicromap2StateEXT;
+    float nearest_candidate=1e30;
+    // A shadow ray against the moving casters alone starts where its maker said (rt_visibility.glsl sunMovingStart).
+    float start=visibility && pc.caster_filter==1u && ray.dy_direction.w>=ray.direction.w && ray.dy_direction.w<ray.origin.w?ray.dy_direction.w:ray.direction.w;
+    rayQueryInitializeEXT(query,scene,flags,mask,ray.origin.xyz,start,ray.direction.xyz,ray.origin.w);
+    while (rayQueryProceedEXT(query)) {
+        if (rayQueryGetIntersectionTypeEXT(query,false)!=gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        bool cutout=false,included=pc.caster_filter==0;
+        uint instance_id=rayQueryGetIntersectionInstanceIdEXT(query,false),triangle=rayQueryGetIntersectionPrimitiveIndexEXT(query,false);
+        Instance instance;Draw draw;uint first;
+        if(rtRayDrawLookup(pc.instances,pc.draws,pc.instance_count,pc.draw_count,instance_id,triangle,instance,draw,first)) {
+            uint relative=first-draw.first_vertex;
+            cutout=rtRayDrawCutout(draw,first);
+            included=rtRayDrawIncluded(draw,pc.caster_filter);
+            if (visibility && ray.dy_origin.w>=0 && cutout && rtRayDrawOwnCutout(draw,rayQueryGetIntersectionTEXT(query,false))) continue;
+            if (cutout && included && pc.candidates!=0ul && draw.batch<pc.material_count) {
+                if(fusedCompact)
+                    hasUnifiedCandidate=hasUnifiedCandidate || rtCandidateSlot(pc.candidates,pc.candidate_reserved,draw.batch)==0u;
+                else rtCandidateMark(pc.candidates,pc.candidate_reserved,pc.candidate_words,index,draw.batch);
+                nearest_candidate=min(nearest_candidate,rayQueryGetIntersectionTEXT(query,false));
+                if(cacheEnabled) {
+                    RtCandidateCache cache=rtCandidateCache(pc.candidates,pc.candidate_reserved,pc.candidate_words,pc.count,index);
+                    uint at=cache.header.x;
+                    if(at<RT_CANDIDATE_CACHE_CAPACITY) {
+                        uvec3 triangle_indices;
+                        if(instance.positions!=0ul && instance.stride>=12u && instance.stride%4u==0u &&
+                            rt_triangle_indices(instance.indices,instance.index_count,instance.vertices,first,triangle_indices)) {
+                            mat4x3 model=rayQueryGetIntersectionObjectToWorldEXT(query,false);
+                            RtCachedCandidate value;
+                            value.draw=uvec4(draw.material,relative,rayQueryGetIntersectionFrontFaceEXT(query,false)?1u:0u,draw.flags.x);
+                            value.identity=uvec4(draw.batch,instance_id,triangle,0);
+                            value.hit=vec4(rayQueryGetIntersectionBarycentricsEXT(query,false),rayQueryGetIntersectionTEXT(query,false),0);
+                            value.a=vec4(vertex(instance,triangle_indices.x,model),0);
+                            value.b=vec4(vertex(instance,triangle_indices.y,model),0);
+                            value.c=vec4(vertex(instance,triangle_indices.z,model),0);
+                            cache.entries[at]=value;cache.header.x=at+1u;
+                        }
+                    } else cache.header.x=0xffffffffu;
+                }
+            }
+        }
+        if (!cutout && included) rayQueryConfirmIntersectionEXT(query);
+    }
+    if (rayQueryGetIntersectionTypeEXT(query,true)!=gl_RayQueryCommittedIntersectionTriangleEXT) {
+        if(hasUnifiedCandidate) appendUnifiedRay(index);
+        if(visibility)results.values[index].state.x=0u;
+        else results.values[index]=result;
+        return;
+    }
+    result.state.x=2;
+    float distance=rayQueryGetIntersectionTEXT(query,true);result.position=vec4(ray.origin.xyz+distance*ray.direction.xyz,distance);
+    // The traversal reports cut-out triangles in the order it meets them, also those behind the opaque hit it
+    // commits later. A ray all of whose cut-outs lie behind that hit has nothing for the cut-out stage: measured
+    // at Talon Rock, 87 of 100 listed rays were of that kind.
+    // Only the chosen light point contributes to an emitter sample.
+    // A strictly closer opaque blocker rejects it even if a cutout is
+    // closer still. Match both distance tests from rt_native_emission.
+    bool blockedEmitter=false;
+    if ((pc.candidate_reserved&4096u)!=0u && ray.dx_origin.w>0) {
+        float sampled=ray.dx_origin.w,tolerance=max(0.001,sampled*0.000002);
+        blockedEmitter=distance<sampled-tolerance && sampled-distance>tolerance;
+    }
+    bool discardCandidates=nearest_candidate<1e30 && (nearest_candidate>distance || blockedEmitter);
+    if (fusedCompact) {
+        // Stage 8 excludes opaque visibility hits. Colour hits retain earlier
+        // cutouts even if the committed material below cannot be evaluated.
+        if(hasUnifiedCandidate && !visibility && !discardCandidates) appendUnifiedRay(index);
+    } else if (pc.candidates!=0ul && discardCandidates)
+        for (uint i=0u;i<pc.candidate_words;i++) CandidateMask(pc.candidates).words[rtCandidateBase(pc.candidates,pc.candidate_reserved)+index*pc.candidate_words+i]=0u;
+    // An accepted opaque blocker makes transmission zero regardless of any
+    // earlier transparent layer. Do not fetch vertices or sort colour hits.
+    if (visibility) { results.values[index].state.x=2u;return; }
+    if (blockedEmitter) { results.values[index]=result;return; }
+    uint instance_id=rayQueryGetIntersectionInstanceIdEXT(query,true),triangle=rayQueryGetIntersectionPrimitiveIndexEXT(query,true);
+    if (instance_id>=pc.instance_count || triangle>0xffffffffu/3) { results.values[index]=result;return; }
+    Instance instance=Instances(pc.instances).values[instance_id];uint first=triangle*3;
+    uvec3 triangle_indices;
+    if (instance.positions==0ul || !rt_triangle_indices(instance.indices,instance.index_count,instance.vertices,first,triangle_indices) || instance.stride<12 || instance.stride%4!=0 ||
+        instance.first_draw>pc.draw_count || instance.draws>pc.draw_count-instance.first_draw) { results.values[index]=result;return; }
+    // Draw ranges follow the native submission order, including ranges without
+    // material capture. Binary search is independent of camera distance.
+    uint low=instance.first_draw,high=low+instance.draws;
+    Draws draws=Draws(pc.draws);
+    while (low<high) { uint middle=low+(high-low)/2;if (draws.values[middle].first_vertex<=first) low=middle+1;else high=middle; }
+    if (low==instance.first_draw) { results.values[index]=result;return; }
+    Draw draw=draws.values[low-1];uint relative=first-draw.first_vertex;
+    uint geometry_count=pc.geometry_count==0?pc.material_count:pc.geometry_count;
+    if (draw.vertices<3 || relative>draw.vertices-3 || draw.material>=geometry_count || draw.batch>=pc.material_count ||
+        (draw.flags.x&2)!=0) { results.values[index]=result;return; }
+    mat4x3 model=rayQueryGetIntersectionObjectToWorldEXT(query,true);
+    vec3 a=vertex(instance,triangle_indices.x,model),b=vertex(instance,triangle_indices.y,model),c=vertex(instance,triangle_indices.z,model);
+    vec3 e1=b-a,e2=c-a,n=cross(e1,e2);
+    if (!finite3(n) || !(dot(n,n)>0)) { results.values[index]=result;return; }
+    vec2 bc=rayQueryGetIntersectionBarycentricsEXT(query,true);vec3 center=vec3(1-bc.x-bc.y,bc);
+    result.hit.barycentrics[0]=vec4(center,0);
+    result.hit.barycentrics[1]=vec4(planeBary(ray.dx_origin.xyz,ray.dx_direction.xyz,a,e1,e2,n,center),0);
+    result.hit.barycentrics[2]=vec4(planeBary(ray.dy_origin.xyz,ray.dy_direction.xyz,a,e1,e2,n,center),0);
+    result.hit.barycentrics[3]=vec4(planeBary(ray.dx_origin.xyz+ray.dy_origin.xyz-ray.origin.xyz,
+        ray.dx_direction.xyz+ray.dy_direction.xyz-ray.direction.xyz,a,e1,e2,n,center),0);
+    bool front=rayQueryGetIntersectionFrontFaceEXT(query,true);
+    if ((draw.flags.y&16u)!=0u) front=(dot(n,ray.direction.xyz)<0)!=((draw.flags.y&8u)!=0u);
+    result.hit.identity=uvec4(draw.material,relative,front?1:0,ray.identity.x);
+    result.normal=vec4(normalize(n),0);result.state.x=1;
+    result.state.w=draw.batch;
+    if ((pc.candidate_reserved&1024u)!=0u) {
+        // A complete bank selects native functions and resources on the GPU.
+        // Preserve each ray's output slot; compact only the two-word jobs.
+        CandidateMask target=CandidateMask(pc.materials),map=CandidateMask(pc.resolved_materials);
+        uint group=map.words[draw.batch*2u];
+        if(group==pc.work_reserved) {
+            uint slot=atomicAdd(target.words[group*4u],1u);
+            if(slot<pc.layer_reserved) {
+                uint jobs=pc.material_count*5u,packed=jobs+pc.layer_reserved*2u;
+                target.words[jobs+slot*2u]=index;
+                target.words[jobs+slot*2u+1u]=map.words[draw.batch*2u+1u];
+                atomicMax(target.words[packed+group*4u],(slot+8u)/8u);
+            }
+        }
+        hits.values[index]=result.hit;result.state.z=index;
+    } else {
+        result.state.y=atomicAdd(batches.values[draw.batch].x,1);
+        // The grouped scatter uses the ordinal above for coherent dispatch
+        // order and state.z for the hit/output slot. They need not coincide.
+        if ((pc.candidate_reserved&8192u)!=0u) {
+            hits.values[index]=result.hit;result.state.z=index;
+        }
+    }
+    results.values[index]=result;
+}

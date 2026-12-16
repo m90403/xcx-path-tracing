@@ -1,0 +1,21 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "rt_hybrid_native.glsl"
+#include "rt_panel_grid.glsl"
+
+layout(local_size_x=8,local_size_y=8) in;
+layout(std430,binding=15) buffer PanelGrid { Panel sources[]; };
+void main() {
+    ivec2 shape=ivec2((p.tile.zw+23u)/24u),cell=ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(cell,shape))) return;
+    // Read only the centres from the preceding pass. Each invocation
+    // writes a disjoint mask and never reads another invocation's mask.
+    uvec4 mask=uvec4(0);
+    for (int y=max(0,cell.y-5);y<=min(shape.y-1,cell.y+5);y++)
+    for (int x=max(0,cell.x-5);x<=min(shape.x-1,cell.x+5);x++) {
+        if (!(sources[y*shape.x+x].centre.w>0)) continue;
+        int id=(y-cell.y+5)*11+x-cell.x+5;
+        mask[id>>5]|=1u<<(id&31);
+    }
+    sources[cell.y*shape.x+cell.x].neighbors=mask;
+}

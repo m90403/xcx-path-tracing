@@ -1,0 +1,28 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x=256) in;
+struct Vertex { uvec4 attributes[32];vec4 position; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Vertices { Vertex data[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) writeonly buffer Positions { vec4 data[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) writeonly buffer Attributes { uvec4 data[]; };
+layout(push_constant) uniform Parameters { uint64_t source,destination,varyings;uint count,first,mask,stride; } p;
+void main() {
+    uint i=p.first+gl_GlobalInvocationID.x;if (i>=p.count) return;
+    // Original indexed vertex evaluation already expanded this triangle list.
+    // Invalid fetches clear clip.w. Reject the entire triangle so one failed
+    // vertex cannot produce a long spurious triangle to the origin.
+    uint base=i-i%3;bool valid=base+2<p.count;
+    for (uint k=0;k<3 && valid;k++) {
+        vec4 c=Vertices(p.source).data[base+k].position;
+        valid=c.w!=0 && !any(isnan(c)) && !any(isinf(c));
+    }
+    Positions(p.destination).data[i]=valid?Vertices(p.source).data[i].position:vec4(0);
+    if(p.varyings!=0ul) {
+        uint at=0u;
+        for(uint location=0u;location<32u;location++)if((p.mask&(1u<<location))!=0u) {
+            Attributes(p.varyings).data[i*(p.stride/16u)+at]=valid?Vertices(p.source).data[i].attributes[location]:uvec4(0);
+            at++;
+        }
+    }
+}

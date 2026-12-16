@@ -1,0 +1,43 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "rt_hybrid_native.glsl"
+
+// Projected area lights, rebuilt from the current material pass, before bloom.
+// Use every pixel of a 24x24 patch, including the untraced checkerboard phase.
+// The existing area sampler still handles sources outside the camera frustum.
+layout(local_size_x=8,local_size_y=8) in;
+#include "rt_panel_grid.glsl"
+layout(std430,binding=15) writeonly buffer PanelGrid { Panel sources[]; };
+shared vec4 weighted[64],power[64];
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    ivec2 base=ivec2(gl_WorkGroupID.xy*24u+gl_LocalInvocationID.xy);
+    vec4 centre=vec4(0),flux=vec4(0);
+    for (int j=0;j<24;j+=8) for (int i=0;i<24;i+=8) {
+        ivec2 q=base+ivec2(i,j);
+        if (any(greaterThanEqual(q,ivec2(p.tile.zw)))) continue;
+        vec4 a=texelFetch(nativeAlbedo,q,0);
+        if (!(a.a>0.01) || !rtNativeCovered(q)) continue;
+        float z=rtNativeDistance(texelFetch(packedDepth,q,0));
+        if (!(z>0.01) || isinf(z)) continue;
+        vec3 emission=rtNativeLinear(a.rgb)*clamp(a.a,0,1);
+        float peak=max(emission.r,max(emission.g,emission.b));
+        if (!(peak>0.002) || any(isnan(emission)) || any(isinf(emission))) continue;
+        float area=abs(4*p.projection.x*p.projection.y)*z*z/float(p.tile.z*p.tile.w);
+        centre+=vec4(rtNativePosition(q,z),1)*peak;
+        flux+=vec4(emission,1)*area;
+    }
+    weighted[lane]=centre;power[lane]=flux;
+    barrier();
+    for (uint stride=32u;stride>0u;stride>>=1u) {
+        if (lane<stride) { weighted[lane]+=weighted[lane+stride]; power[lane]+=power[lane+stride]; }
+        barrier();
+    }
+    if (lane==0u) {
+        uint dest=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+        vec4 v=weighted[0];
+        if (v.w>0) v.xyz/=v.w;
+        sources[dest].centre=v;
+        sources[dest].flux=power[0];
+    }
+}

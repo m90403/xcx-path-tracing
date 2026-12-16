@@ -1,0 +1,23 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "rt_hybrid_native.glsl"
+layout(local_size_x=64) in;
+void main() {
+    // The tile start holds the tile capacity and, above bit 24, the number of
+    // tiles of the traced list when a second (history-only) list follows it.
+    uint capacity=p.tile.x&0xffffffu,traced=p.tile.x>>24,full=p.tile.z*p.tile.w;
+    uint tile=gl_GlobalInvocationID.x;if(tile>=p.tile.y || capacity==0u)return;
+    uint total=pixelMap.count,first=tile*capacity;
+    if(traced!=0u && tile>=traced) {
+        if(2u*full>=pixelMap.values.length())return;
+        total=pixelMap.values[2u*full];first=(tile-traced)*capacity;
+    }
+    uint count=first<total?min(total-first,capacity):0u;
+    // Header/list bytes rounded to the same sixteen-byte boundary as the host.
+    uint words=traced!=0u?2u*full+2u:full;
+    uint base=((8u+words*4u+15u)&~15u)/4u-2u+tile*4u;
+    if(base+3u>=pixelMap.values.length())return;
+    pixelMap.values[base]=(count+63u)/64u;
+    pixelMap.values[base+1u]=pixelMap.values[base+2u]=1u;
+    pixelMap.values[base+3u]=count;
+}

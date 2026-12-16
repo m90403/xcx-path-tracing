@@ -1,0 +1,40 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "rt_vertex_fetch.glsl"
+#include "rt_material_geometry.glsl"
+layout(local_size_x=64) in;
+struct Hit { vec4 barycentrics[4];uvec4 identity; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Geometries { Geometry data[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Hits { Hit data[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Commands { uvec4 data[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) writeonly buffer VertexCommands { uvec4 data[]; };
+layout(push_constant) uniform Parameters {
+    uint64_t geometry,hits,inputs,commands,vertex_commands;
+    uint count,geometry_count,batches,reserved;
+} p;
+void main() {
+    uint id=gl_GlobalInvocationID.x;
+    if (id<p.batches) {
+        uvec4 command=Commands(p.commands).data[id];
+        // The material sorter has already bounded these to this ray tile.
+        if (command.x>p.count || command.w>p.count-command.x) command=uvec4(0,1,1,0);
+        uint vertices=command.x*3;
+        VertexCommands(p.vertex_commands).data[id]=uvec4(vertices,1,1,command.w*3);
+        VertexCommands(p.vertex_commands).data[p.batches+id]=uvec4((vertices+63u)/64u,1,1,command.w*3);
+    }
+    uint count=p.reserved==1u?min(p.count,Commands(p.commands).data[p.batches*2u].w):p.count;
+    if (id/3>=count) return;
+    Hit hit=Hits(p.hits).data[id/3];
+    Input result;
+    for (uint k=0;k<32;k++) result.attributes[k]=uvec4(0);
+    result.indices=uvec4(0);result.draw=uvec4(0,0,0,1);
+    if (hit.identity.x<p.geometry_count) {
+        Geometry geometry=Geometries(p.geometry).data[hit.identity.x];
+        uint vertex=hit.identity.y+id%3;
+        if (geometry.vertex_source!=0ul && vertex>=hit.identity.y)
+            result=rt_fetch_vertex(Fetch(geometry.vertex_source),vertex);
+    }
+    Inputs(p.inputs).data[id]=result;
+}

@@ -1,0 +1,50 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#include "rt_sampling.glsl"
+#include "rt_world_space.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform accelerationStructureEXT scene;
+layout(binding=1) uniform sampler2D packedDepth;
+layout(binding=2,rgba8) uniform image2D shadowMask;
+layout(push_constant) uniform Parameters {
+    vec4 projection; // inverse projection diagonal, raster jitter in pixels
+    vec4 depthDecode;
+    vec4 sun; // towards sun in world space, ray origin bias
+    vec4 remap; // original shadow scale, offset, native fallback, maximum distance
+    vec4 soft; // tangent of angular radius, sample count
+    vec4 worldRow0;
+    vec4 worldRow1;
+    vec4 worldRow2;
+} p;
+void main() {
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy), size=imageSize(shadowMask);
+    if (any(greaterThanEqual(pixel,size))) return;
+    float z=dot(texelFetch(packedDepth,pixel,0).rgb,p.depthDecode.xyz);
+    if (z>=-0.01 || z< -p.remap.w) return;
+    vec2 ndc=(vec2(pixel)+0.5-p.projection.zw)/vec2(size)*2.0-1.0;
+    ndc.y=-ndc.y; // Vulkan target's top row is the original camera's positive Y.
+    vec3 origin=rt_world_position(vec3(ndc*p.projection.xy*(-z),z),p.worldRow0,p.worldRow1,p.worldRow2);
+    vec3 dir=normalize(p.sun.xyz);
+    vec3 axis=abs(dir.z)<0.95 ? vec3(0,0,1) : vec3(1,0,0);
+    vec3 basisU=normalize(cross(axis,dir)),basisV=cross(dir,basisU);
+    uint count=p.soft.x>0.0 ? uint(p.soft.y) : 1u;
+    float visible=0.0;
+    for (uint i=0u;i<count;i++) {
+        vec2 disk=count>1u ? rt_disk(i,count)*p.soft.x : vec2(0);
+        vec3 sampleDir=normalize(dir+basisU*disk.x+basisV*disk.y);
+        rayQueryEXT ray;
+        rayQueryInitializeEXT(ray,scene,gl_RayFlagsTerminateOnFirstHitEXT|gl_RayFlagsOpaqueEXT,3,
+                             origin+dir*p.sun.w,0.001,sampleDir,p.remap.w);
+        while(rayQueryProceedEXT(ray)) {}
+        visible+=rayQueryGetIntersectionTypeEXT(ray,true)==gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+    }
+    visible/=float(count);
+    float shadow=visible*p.remap.x+p.remap.y;
+    vec4 old=imageLoad(shadowMask,pixel);
+    // R is combined sun visibility. G/B retain their native dynamic/static meanings.
+    // Until off-camera and alpha-tested geometry can be traced, keep native occlusion
+    // as well. Replacement mode is a diagnostic of ray coverage, not the default.
+    old.r=p.remap.z>=2?mix(shadow,old.r,(p.remap.z-2)*0.01):p.remap.z>0.5 ? min(old.r,shadow) : shadow;
+    imageStore(shadowMask,pixel,old);
+}

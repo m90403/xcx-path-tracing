@@ -1,0 +1,381 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#ifdef RT_DRAMATIC
+#extension GL_EXT_ray_query : require
+#endif
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "rt_hybrid_native.glsl"
+layout(buffer_reference,std430,buffer_reference_align=4) writeonly buffer Diagnostic { uint pixels[]; };
+// Positive half and unsigned R11G11B10 share the five exponent bits.
+uint packScene(vec3 rgb) {
+    vec3 c=clamp(rgb,0,64512);
+    uint rg=packHalf2x16(c.xy),b=packHalf2x16(vec2(c.z,0));
+    return ((rg>>4)&2047u)|(((rg>>20)&2047u)<<11)|((b>>5)<<22);
+}
+#include "rt_replacement.glsl"
+#ifdef RT_DRAMATIC
+// Local fill from visible emissive details. Estimate the projected solid
+// angle in view space, then check the segment against the actual world TLAS.
+// Screen distance is a smooth support window only, never the depth metric.
+layout(binding=16) uniform accelerationStructureEXT scene;
+// Short, hard contact rays refine near intersections missed by the regular
+// sun bias. Keep the character wrap-light rule and fade out at long range.
+float contactShade(ivec2 pixel,float depth) {
+    int count=int(coverage.effects.w);
+    if (count==0 || depth>60 || dot(coverage.sun.xyz,coverage.sun.xyz)<0.5) return 0;
+    vec3 n=normalize(rt_world_direction(rtNativeNormal(pixel),p.worldRow0,p.worldRow1,p.worldRow2));
+    vec3 dir=normalize(coverage.sun.xyz);
+    if (dot(n,dir)<0.1) return 0;
+    vec3 start=rt_world_position(rtNativePosition(pixel,depth),p.worldRow0,p.worldRow1,p.worldRow2)+n*0.012;
+    vec3 u=normalize(cross(abs(dir.z)<0.95?vec3(0,0,1):vec3(1,0,0),dir)),v=cross(dir,u);
+    float blocked=0;
+    for (int i=0;i<count;i++) {
+        float angle=float(i)*2.39996323;
+        vec3 wi=normalize(dir+(u*cos(angle)+v*sin(angle))*sqrt(float(i)/float(count))*max(0.07,coverage.sun.w));
+        rayQueryEXT q;
+        rayQueryInitializeEXT(q,scene,gl_RayFlagsOpaqueEXT|gl_RayFlagsTerminateOnFirstHitEXT,3,start,0.002,wi,0.85);
+        while (rayQueryProceedEXT(q)) {}
+        if (rayQueryGetIntersectionTypeEXT(q,true)!=gl_RayQueryCommittedIntersectionNoneEXT) blocked++;
+    }
+    return blocked/float(count)*(1-smoothstep(35,60,depth));
+}
+#include "rt_panel_grid.glsl"
+layout(std430,binding=15) readonly buffer PanelGrid { Panel sources[]; };
+vec3 panelLight(ivec2 pixel,float depth,vec3 diffuse,vec3 spec,float gloss) {
+    ivec2 shape=ivec2((p.tile.zw+23u)/24u),cell=pixel/24;
+    uvec4 mask=sources[cell.y*shape.x+cell.x].neighbors;
+    if (all(equal(mask,uvec4(0)))) return vec3(0);
+    vec3 at=rtNativePosition(pixel,depth),normal=rtNativeNormal(pixel);
+    vec3 view=normalize(-at),sum=vec3(0);
+    float radius=min(118.0,0.14*float(p.tile.w));
+    for (int word=0;word<4;word++)
+    for (uint bits=mask[word];bits!=0u;bits&=bits-1u) {
+        int id=word*32+findLSB(bits);
+        int x=cell.x+id%11-5,y=cell.y+id/11-5;
+        Panel source=sources[y*shape.x+x];
+        vec3 point=source.centre.xyz,offset=point-at;
+        float d2=dot(offset,offset);
+        if (!(d2>0.0001 && d2<144.0)) continue;
+        vec2 ndc=point.xy/(-point.z*p.projection.xy);
+        vec2 shift=(ndc*vec2(0.5,-0.5)+0.5)*vec2(p.tile.zw)+p.projection.zw-(vec2(pixel)+0.5);
+        float fade=1-smoothstep(0.45*radius,radius,length(shift));
+        if (fade<=0) continue;
+        float d=sqrt(d2);
+        vec3 wi=offset/d;
+        float cosine=max(dot(normal,wi),0.0);
+        vec3 h=wi+view;
+        float lobe=pow(max(0,dot(normal,h)*inversesqrt(max(dot(h,h),1e-6))),mix(6,48,gloss));
+        // Soft finite-area limit near contact, plus a rounded edge response.
+        vec3 incident=source.flux.rgb*(fade*(1-smoothstep(6,12,d))/(RT_PI*d2+source.flux.w+0.002));
+        vec3 light=incident*(diffuse*(0.16+0.84*cosine)+spec*(0.14+2.5*lobe)+vec3(0.065));
+        // Retain the finite-area edge and glossy terms on dark metal in
+        // both models. The same world visibility test gates every term.
+        if (max(light.x,max(light.y,light.z))<0.000004) continue;
+        float bias=min(0.035,d*0.12);
+        vec3 start=at+normal*bias,segment=point-start;
+        float limit=length(segment)-bias;
+        if (limit<=0.001) continue;
+        vec3 pos=rt_world_position(start,p.worldRow0,p.worldRow1,p.worldRow2);
+        vec3 dir=normalize(rt_world_direction(segment,p.worldRow0,p.worldRow1,p.worldRow2));
+        rayQueryEXT query;
+        rayQueryInitializeEXT(query,scene,gl_RayFlagsOpaqueEXT|gl_RayFlagsTerminateOnFirstHitEXT,3,pos,0.001,dir,limit);
+        while (rayQueryProceedEXT(query)) {}
+        if (rayQueryGetIntersectionTypeEXT(query,true)==gl_RayQueryCommittedIntersectionNoneEXT) sum+=light;
+    }
+    // Match the panel response of the original lighting controls.
+    // Soft knee preserves the hue at a stack of overlapping lights.
+    sum*=40.0*(ptTuned()?coverage.effects.x/3.5:1.0);
+    return sum/(1+max(sum.r,max(sum.g,sum.b))*0.5);
+}
+#endif
+layout(local_size_x=64) in;
+bool rtReady(vec4 value) { return value.a==1 && !any(isnan(value.rgb)) && !any(isinf(value.rgb)); }
+// Native aerial perspective follows diffuse + specular, before the SDR chain.
+// Evaluate the game's three fog lobes directly, without using lit scene RGB.
+vec3 airLight(vec3 eye) {
+    float x=clamp(1-abs(dot(eye,coverage.fogRows[0].xyz)),0,1);
+    float h=pow(x,max(coverage.fogRows[3].w,1e-5));
+    h=mix(h,x*coverage.sources.w,clamp((h-0.8)*5,0,1));
+    float s=pow(clamp(dot(eye,coverage.fogRows[1].xyz),0,1),max(coverage.fogRows[4].w,1e-5));
+    return coverage.fogRows[2].xyz+coverage.fogRows[3].xyz*h+coverage.fogRows[4].xyz*s;
+}
+// Integrate the sun highlight over the pixel footprint. At a silhouette
+// use the derivative on the continuous side, never the background normal.
+// The normal of a specular microfacet bisects the sun and view directions.
+float sunSlope(ivec2 pixel,vec3 n,RtReceiver r) {
+    float a=ptLightSlope(r.specular.w,r.normal.w!=0);
+    float variance=0;
+    if (a<0.5) {
+        ivec2 hi=ivec2(p.tile.zw)-1;
+        for (int i=0;i<2;i++) {
+            ivec2 stepUV=i==0?ivec2(1,0):ivec2(0,1);
+            vec3 loN=rtNativeNormal(max(pixel-stepUV,ivec2(0)))-n;
+            vec3 hiN=rtNativeNormal(min(pixel+stepUV,hi))-n;
+            variance+=min(dot(loN,loN),dot(hiN,hiN))/12;
+        }
+    }
+    float disc=coverage.sun.w;
+    return sqrt(min(1.0,a*a+variance+disc*disc/8));
+}
+// Average the diffuse sun over a small patch of a wrap material.
+// Depth and lighting class prevent spreading visibility across the
+// silhouette or onto clothing. Highlights retain the original visibility.
+float skinVisibility(ivec2 pixel,float depth,float centre) {
+    float radius=0.022*float(p.tile.w)/(2*abs(p.projection.y)*depth);
+    if (radius<0.6 || (coverage.test.x&32u)==0u) return centre;
+    float sum=centre,weight=1;
+    for (int i=0;i<12;i++) {
+        float a=float(i)*2.39996323;
+        vec2 stepPixel=min(radius,12.0)*sqrt((float(i)+0.5)/12.0)*vec2(cos(a),sin(a));
+        ivec2 q=pixel+ivec2(round(stepPixel));
+        if (any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,ivec2(p.tile.zw)))) continue;
+        int c=rtPixelClass(q,p.tile.z);
+        if (c<0 || (coverage.classes[c].y&8u)==0u) continue;
+        float dz=rtNativeDistance(texelFetch(packedDepth,q,0))-depth;
+        float w=exp(-0.5*dz*dz/(0.016*0.016));
+        sum+=w*clamp(textureLod(nativeShadow,(vec2(q)+0.5)/vec2(p.tile.zw),0).r,0,1);
+        weight+=w;
+    }
+    return sum/weight;
+}
+// Estimate how much of the upper hemisphere is hidden by nearby
+// features such as a jaw. Integrate only within the scattering material,
+// with a finite range so background edges cannot darken a face.
+float wrapExposure(ivec2 pixel,float depth,vec3 n) {
+    if ((coverage.test.x&32u)==0u) return 1;
+    float scale=float(p.tile.w)/(2*abs(p.projection.y)*depth);
+    if (scale<12) return 1;
+    vec3 center=rtNativePosition(pixel,depth);
+    float occlusion=0;
+    for (int i=0;i<9;i++) {
+        vec2 offset=vec2(float(i%3-1)*0.55,-1)*float(i/3+1)*0.026;
+        ivec2 q=pixel+ivec2(round(offset*scale));
+        if (any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q,ivec2(p.tile.zw)))) continue;
+        int c=rtPixelClass(q,p.tile.z);
+        if (c<0 || (coverage.classes[c].y&8u)==0u) continue;
+        float z=rtNativeDistance(texelFetch(packedDepth,q,0));
+        vec3 d=rtNativePosition(q,z)-center;
+        float len=length(d);
+        occlusion+=max(dot(n,d)/max(len,0.001)-0.06,0)*(1-smoothstep(0.06,0.15,len));
+    }
+    return 1-clamp(occlusion/9,0,0.7);
+}
+vec3 relight(ivec2 pixel,vec2 uv,float depth,RtReceiver r,RtLighting light,vec4 albedo,
+             vec4 specular,vec4 ambient,bool wrapLit,float fog,vec3 native,out vec3 meter) {
+    int view=ptView();
+    vec3 n=rtNativeNormal(pixel),v=normalize(-rtNativePosition(pixel,depth));
+    vec3 L=coverage.direction.xyz;
+    float emit=clamp(albedo.a,0,1);
+    vec3 source=rtNativeLinear(albedo.rgb)*emit*coverage.lighting.w;
+    vec3 key=vec3(0),whiteKey=vec3(0);
+    bool masked=dot(coverage.sun.xyz,coverage.sun.xyz)>0.5;
+    float diffuseVis=1;
+    float wrap=wrapLit && ptFull()?clamp(specular.a,0,1):0;
+    if (dot(L,L)>0.001 && (dot(L,n)>0 || wrap>0)) {
+        L=normalize(L);
+        float vis=1;
+        if (masked && depth<coverage.direction.w)
+            vis=clamp(textureLod(nativeShadow,uv,0).r,0,1);
+#ifdef RT_DRAMATIC
+        if (masked && vis>0 && depth<coverage.direction.w) vis*=1-contactShade(pixel,depth);
+        if (!masked && depth<coverage.direction.w && any(greaterThan(coverage.key.rgb,vec3(0)))) {
+            // At night the directional light may still be used but the game
+            // has no shadow target. Query visibility along its own direction.
+            vec3 wi=normalize(rt_world_direction(L,p.worldRow0,p.worldRow1,p.worldRow2));
+            rayQueryEXT q;
+            rayQueryInitializeEXT(q,scene,gl_RayFlagsOpaqueEXT|gl_RayFlagsTerminateOnFirstHitEXT,3,
+                r.position.xyz+0.002*r.normal.xyz,0.001,wi,coverage.direction.w);
+            while (rayQueryProceedEXT(q)) {}
+            vis=rayQueryGetIntersectionTypeEXT(q,true)==gl_RayQueryCommittedIntersectionNoneEXT?1:0;
+        }
+#endif
+        diffuseVis=vis;
+        if (masked && wrap>0 && depth<coverage.direction.w)
+            diffuseVis=skinVisibility(pixel,depth,vis);
+        vec3 highlight=ptBRDF(n,v,L,vec3(0),r.specular.rgb,sunSlope(pixel,n,r),
+                              ptSunSpecular(coverage.key.w)*(1-emit));
+        // Use the native material's broad diffuse response, but multiply
+        // every part by the same shadow visibility, including under the jaw.
+        float cosine=mix(clamp(dot(n,L),0,1),clamp(dot(n,L)*0.5+0.5,0,1),wrap);
+        whiteKey=((1-emit)*cosine*diffuseVis+highlight*vis)*coverage.key.rgb;
+        key=(r.diffuse.rgb*cosine*diffuseVis+highlight*vis)*coverage.key.rgb;
+    }
+    vec3 local=light.localDirect.rgb;
+    if (!ptFull()) local=2*(local*r.diffuse.rgb+rtNativeSpecular(specular)*light.localDirect.a*(1-emit));
+    vec3 direct=ptFull()?key*coverage.sources.x+local*coverage.sources.y:key+local;
+    vec3 area=rtReady(light.diffuseBounce)?max(light.emissive.rgb,vec3(0)):vec3(0);
+    vec3 indirect=rtReady(light.diffuseBounce)?max(light.diffuseBounce.rgb-area,vec3(0))*coverage.lighting.x*coverage.lighting.y:vec3(0);
+    // A wrapped diffuse lobe (0.5+0.5*N.L) integrates to 2*pi over
+    // the sphere versus pi for cosine. Approximate its low-frequency
+    // response from traced incident light. Keep spill, specular and
+    // the shadow mask out of this material-specific correction.
+    indirect*=1+wrap;
+    // The far side of the wrap lobe also receives ground return.
+    // Approximate the missing diffuse bounce with neutral 18% ground.
+    // Only static sun visibility drives it. A head can occlude the neck
+    // without blocking daylight on the surrounding terrain.
+    vec3 groundReturn=vec3(0);
+    if (masked && ptFull() && depth<coverage.direction.w) {
+        vec2 masks=clamp(textureLod(nativeShadow,uv,0).gb,0,1);
+        float terrain=masks.y;
+        float horizontalSun=max(0,coverage.sun.y);
+        groundReturn=0.18*terrain*horizontalSun*coverage.key.rgb*coverage.sources.x*wrap;
+        // Match the special material's diffuse transmission under
+        // moving occluders. Keep static occlusion and the direct term intact.
+        // Scatter only the blocked fraction, never specular or clear sunlight.
+        float blocked=1-diffuseVis;
+        float facing=clamp(dot(n,L)*0.5+0.5,0,1);
+        groundReturn+=coverage.key.rgb*coverage.sources.x*(0.25*wrap*facing*terrain*blocked);
+        if (wrap>0) groundReturn*=wrapExposure(pixel,depth,n);
+        groundReturn*=coverage.lighting.x*coverage.lighting.y;
+        // Approximate a shallow scattering path with a single traversal
+        // through the pigment layer (the diffuse colour is a round trip).
+        vec3 tint=sqrt(clamp(r.diffuse.rgb,0,1));
+        indirect+=groundReturn*mix(r.diffuse.rgb,tint,wrap);
+        // At a moving shadow on a non-wrapped material, use only the
+        // missing fraction of the same broad return. Do not count a
+        // well-resolved ground bounce twice or fill static shadows.
+        // Use a broad lower hemisphere for first-bounce paths ending on
+        // dark character geometry. Upward-facing ground gets no such term.
+        float skyToGround=1-max(0,r.normal.y);
+        vec3 estimate=0.18*terrain*horizontalSun*coverage.key.rgb*coverage.sources.x*skyToGround;
+        vec3 resolved=rtReady(light.visibility)?light.visibility.rgb:vec3(0);
+        vec3 missing=max(estimate-resolved,vec3(0))*(1-masks.x)*(wrapLit?0:1);
+        missing*=coverage.lighting.x*coverage.lighting.y;
+        indirect+=missing*r.diffuse.rgb;
+        groundReturn+=missing;
+    }
+    vec3 reflection=rtReady(light.reflection)?light.reflection.rgb*coverage.surface.x*(ptFull()?1-emit:1):vec3(0);
+    // A sunless scene loses most of the definition of polished metal when
+    // both reflection paths are off. Use the authored environment as a
+    // bounded specular source. Keep the traced shadows and diffuse response.
+    // In Full mode effects.y holds night highlights, in Hybrid it holds grade.
+    if (ptFull() && !masked && !wrapLit && (rtFlags()&8u)==0u &&
+        coverage.surface.x==0 && coverage.compare.w==0 && coverage.effects.y>0 && specular.a>0) {
+        vec3 f0=clamp(rtNativeLinear(specular.rgb),0,1);
+        float metal=smoothstep(0.045,0.40,max(f0.r,max(f0.g,f0.b)));
+        vec3 env=max(textureLod(nativeEnvironment,-reflect(-v,n).xy*0.5+0.5,0).rgb,vec3(0));
+        vec3 sheen=5.0*rtNativeSpecular(specular)*clamp(specular.a,0,1)*env;
+        float peak=max(sheen.r,max(sheen.g,sheen.b));
+        reflection=coverage.effects.y*(1-emit)*mix(0.10,0.82,metal)*sheen/(1+0.65*peak);
+    }
+    vec3 spill=area;
+#ifdef RT_DRAMATIC
+    if (coverage.effects.x>0) {
+        vec3 panels=panelLight(pixel,depth,ptFull()?r.diffuse.rgb:rtNativeLinear(albedo.rgb),
+                                rtNativeSpecular(specular),clamp(specular.a,0,1));
+        // Projected panels can also be sampled by the area-light estimator.
+        // Use the dominant estimate, never add both estimates of one source.
+        panels*=1-emit;
+        if (!ptFull()) spill+=panels;
+        else if (dot(panels,vec3(0.2126,0.7152,0.0722))>dot(area,vec3(0.2126,0.7152,0.0722))) spill=panels;
+    }
+#endif
+    // Aux alpha is also the exposure meter. The native renderer measures
+    // incident diffuse light (a white reference), plus specular and emission.
+    // Preserve that convention using the traced estimates, before fog.
+    vec3 incoming=rtReady(light.visibility)?light.visibility.rgb:vec3(0);
+    meter=source+whiteKey*coverage.sources.x+local*coverage.sources.y+
+        (incoming*(1+wrap)*coverage.lighting.x*coverage.lighting.y+groundReturn)*(1-emit)+2*coverage.lighting.z*ambient.rgb*(1-emit);
+    if (view==2) return direct;
+    if (view==3) return indirect;
+    if (view==4) return reflection;
+    if (view==5) return source+spill;
+    if (view==6) return spill;
+    if (coverage.compare.w>0 && !wrapLit && (rtFlags()&8u)==0u) {
+        vec3 env=textureLod(nativeEnvironment,-reflect(-v,n).xy*0.5+0.5,0).rgb;
+        reflection=mix(reflection,5*rtNativeSpecular(specular)*specular.a*env,coverage.compare.w);
+    }
+    float occlusion=1;
+    if (coverage.compare.z>0) {
+        float ao=masked?rtNativeDiffuseWeight(0,uv):textureLod(nativeAO,uv,0).r;
+        occlusion=mix(1,clamp(ao,0,1),coverage.compare.z);
+    }
+    vec3 fill=2*coverage.lighting.z*ambient.rgb*r.diffuse.rgb;
+    vec3 lit=source+direct+spill+(indirect+reflection+fill)*occlusion;
+    if (fog>0) lit=mix(lit,airLight(-v),fog);
+    return coverage.sources.z>0?mix(lit,native,coverage.sources.z):lit;
+}
+void main() {
+    uint index=gl_GlobalInvocationID.x;ivec2 pixel;
+    if (!rtNativePixel(index,pixel) || index>=results.length() || receivers[index].position.w==0) return;
+    RtLighting light=results[index];vec3 delta=vec3(0);
+    vec4 albedo=texelFetch(nativeAlbedo,pixel,0),specular=texelFetch(nativeSpecular,pixel,0);
+    vec4 ambient=texelFetch(nativeAmbient,pixel,0);
+    vec3 diffuse=rtNativeLinear(albedo.rgb),spec=rtNativeSpecular(specular);
+    vec2 uv=(vec2(pixel)+0.5)/vec2(p.tile.zw);
+    float distance=rtNativeDistance(texelFetch(packedDepth,pixel,0));
+    float fog=clamp(pow(max(0,(distance-p.fog.x)*p.fog.y),p.fog.z),0,1)*p.fog.w;
+    vec4 old=texelFetch(nativeLighting,pixel,0);
+    if (ptFull() || ptView()>=2) {
+        bool wrapped=rtWrapped(pixel);
+        vec3 meter;
+        vec3 lit=relight(pixel,uv,distance,receivers[index],light,albedo,specular,ambient,wrapped,fog,old.rgb,meter);
+        if (any(isnan(meter)) || any(isinf(meter))) meter=vec3(0);
+        // The bloom dispatch is ordered after composition by native_record.
+        results[index].visibility=vec4(clamp(meter,0,65000),1);
+        if (any(isnan(lit)) || any(isinf(lit))) lit=vec3(0);
+        if (ptView()>=2 && any(notEqual(coverage.diagnostic.xy,uvec2(0)))) {
+            Diagnostic dst=Diagnostic(packUint2x32(coverage.diagnostic.xy));
+            dst.pixels[uint(pixel.y)*p.tile.z+uint(pixel.x)]=packScene(lit);
+        }
+        imageStore(outputLighting,pixel,vec4(clamp(lit,0,65000),old.a));
+        return;
+    }
+    float diffuseWeight=rtNativeDiffuseWeight(albedo.a,uv);
+    // Skin and hair (wrap lit, flag bits 24 == 16) never get less diffuse light than the game's flat ambient
+    // gave them. One bounce from a face under its hair returns less than that term, and the original's look is
+    // a face that stays readable in any light: the traced light replaces the ambient only where it is brighter.
+    bool wrapLit=rtWrapped(pixel);
+    if (rtReady(light.diffuseBounce)) {
+        vec3 change=light.diffuseBounce.rgb+2*(light.localDirect.rgb-ambient.rgb)*diffuse*diffuseWeight;
+        if (ptTuned()) change=coverage.lighting.x*(change+(coverage.lighting.y-1)*light.diffuseBounce.rgb);
+        delta+=wrapLit?max(change,vec3(0)):change;
+    }
+    if (rtReady(light.reflection)) {
+        vec3 normal=rtNativeNormal(pixel),incoming=normalize(rtNativePosition(pixel,distance));
+        vec3 reflected=reflect(incoming,normal);
+        vec3 oldEnvironment=(rtFlags()&8u)!=0u?vec3(0):textureLod(nativeEnvironment,-reflected.xy*0.5+0.5,0).rgb;
+        // The specular alpha of a wrap-lit surface is its wrap factor (rt_hybrid_receivers.comp): no environment term to take out.
+        // Nor does it get a traced reflection (its receiver's specular colour is zero), so the game's specular
+        // share of the ambient and local light stays: taken out with nothing in its place it left the shiny
+        // parts of a face (cheeks, nose, chin) as black shapes.
+        delta+=light.reflection.rgb*(ptTuned()?coverage.surface.x:1.0);
+        if (!wrapLit) delta-=spec*(5*specular.a*oldEnvironment+2*(ambient.a-light.localDirect.a)*diffuseWeight);
+    }
+    if (rtReady(light.emissive)) delta+=light.emissive.rgb;
+    // Replacement happens in linear HDR, before the existing bloom/tonemap/DLSS
+    // chain. Keep native direct lights, emission, fog colour and alpha intact.
+    // The target is an unsigned HDR format and the game's later passes raise its values to a power. Taking out
+    // the game's ambient term leaves a dark pixel a hair below zero (rounding of the stored light): that became
+    // NaN in tone mapping and showed as red or green glow around hair and leaves once bloom spread it.
+    vec3 colour=max(old.rgb+delta*(1-fog),vec3(0));
+#ifdef RT_DRAMATIC
+    float emit=clamp(albedo.a,0,1);
+    vec3 emission=diffuse*emit;
+    vec3 spill=ptTuned() && coverage.effects.x==0?vec3(0):panelLight(pixel,distance,diffuse,spec,clamp(specular.a,0,1));
+    // Preserve the game's fog and direct lighting. Cool occluded surfaces
+    // slightly and warm sunlit material while retaining wrap-lit skin.
+    vec3 sh=textureLod(nativeShadow,uv,0).rgb;
+    float sun=clamp((rtFlags()&8u)!=0u?clamp(sh.g+0.5,0,1)*sh.b:sh.r,0,1);
+    vec3 key=mix(vec3(0.66,0.75,0.93),vec3(1.115,1.065,1.035),sun);
+    float luma=dot(colour,vec3(0.2126,0.7152,0.0722));
+    vec3 grade=mix(vec3(luma),colour,1.065)*key;
+    vec3 extra=vec3(0);
+    if (rtReady(light.reflection)) extra+=0.36*max(light.reflection.rgb,vec3(0));
+    if (rtReady(light.diffuseBounce)) extra+=0.20*max(light.diffuseBounce.rgb,vec3(0));
+    float boost=2.5;
+    if (ptTuned()) {
+        boost=coverage.lighting.w-1;
+        extra=vec3(0);
+        grade=mix(colour,grade,coverage.effects.y);
+        if (!wrapLit) grade*=1-0.42*sun*contactShade(pixel,distance);
+        grade+=2*coverage.lighting.z*ambient.rgb*diffuse*diffuseWeight;
+    }
+    vec3 change=(grade-colour+extra)*(1-emit)*(wrapLit?0.30:1.0);
+    colour=max(colour+(change+spill*(1-emit)+emission*boost)*(1-fog),vec3(0));
+    if (any(isnan(colour)) || any(isinf(colour))) colour=old.rgb;
+#endif
+    imageStore(outputLighting,pixel,vec4(colour,old.a));
+}

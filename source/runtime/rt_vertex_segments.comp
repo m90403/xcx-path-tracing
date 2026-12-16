@@ -1,0 +1,36 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_GOOGLE_include_directive : require
+#include "rt_vertex_fetch.glsl"
+layout(local_size_x=256) in;
+layout(buffer_reference,std430,buffer_reference_align=4) writeonly buffer Segments { uint data[]; };
+layout(push_constant) uniform Parameters { uint64_t source;uint64_t destination;uint count;uint first; } p;
+shared uint starts[256];
+shared uint carry;
+void main() {
+    Fetch f=Fetch(p.source);uint lane=gl_LocalInvocationID.x;
+    if (lane==0) carry=0;
+    barrier();
+    // One cooperative linear scan, independent of ray/vertex counts. Preserve
+    // restart phase across workgroup-sized blocks without any host readback.
+    for (uint64_t base=0; base<uint64_t(p.count); base+=256ul) {
+        uint64_t at=base+lane,offset=(at+f.first)*f.index_size;
+        bool present=at<uint64_t(p.count);
+        bool ok=present && f.indices!=0ul && (f.index_size==1 || f.index_size==2 || f.index_size==4) &&
+            offset<=f.index_bytes && uint64_t(f.index_size)<=f.index_bytes-offset;
+        bool restart=!ok;
+        if (ok) restart=bytesAt(f.indices,offset,f.index_size)==f.restart_index;
+        starts[lane]=present && restart?uint(at)+1:carry;
+        barrier();
+        for (uint step=1;step<256;step*=2) {
+            uint previous=lane>=step?starts[lane-step]:0;
+            barrier();
+            starts[lane]=max(starts[lane],previous);
+            barrier();
+        }
+        if (present) Segments(p.destination).data[uint(at)]=starts[lane];
+        if (lane==255) carry=starts[lane];
+        barrier();
+    }
+}

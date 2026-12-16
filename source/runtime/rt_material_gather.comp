@@ -1,0 +1,66 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "rt_geometry_indices.glsl"
+layout(local_size_x=64) in;
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer VaryingWords { uint words[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer ClipVertices { vec4 positions[]; };
+#include "rt_material_geometry.glsl"
+struct Hit { vec4 barycentrics[4];uvec4 identity; };
+struct NativeInput { uvec4 attributes[34]; };
+layout(set=0,binding=0,std430) readonly buffer Geometries { Geometry geometries[]; };
+layout(set=0,binding=1,std430) readonly buffer Hits { Hit hits[]; };
+layout(set=0,binding=2,std430) writeonly buffer Inputs { NativeInput inputs[]; };
+struct VertexOutput { uvec4 attributes[32];vec4 position; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer VertexOutputs { VertexOutput data[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer GatherWork { uvec4 command; };
+layout(push_constant) uniform Parameters { uint count;uint reserved;uint64_t vertex_outputs;uint64_t work; } parameters;
+bool finite4(vec4 value) { return !any(isnan(value)) && !any(isinf(value)); }
+void main() {
+    uint index=gl_GlobalInvocationID.x,hit_index=index/4,lane=index%4;
+    uint count=parameters.work!=0ul?min(parameters.count,GatherWork(parameters.work).command.w):parameters.count;
+    if (hit_index>=count || hit_index>=hits.length() || index>=inputs.length()) return;
+    for (uint i=0;i<34;i++) inputs[index].attributes[i]=uvec4(0);
+    Hit hit=hits[hit_index];if (hit.identity.x>=geometries.length()) return;
+    Geometry geometry=geometries[hit.identity.x];uint first=hit.identity.y;
+    uvec3 triangle_indices;
+    bool evaluate=geometry.vertex_source!=0ul;
+    if (geometry.provoking>2 || geometry.stride<4 || geometry.stride%4!=0) return;
+    if (evaluate) {
+        if (parameters.vertex_outputs==0ul) return;
+        geometry.varyings=parameters.vertex_outputs+uint64_t(hit_index)*3ul*528ul;
+        geometry.stride=528;
+        triangle_indices=uvec3(0,1,2);
+    } else if (geometry.clip==0ul || geometry.varyings==0ul ||
+        !rt_triangle_indices(geometry.indices,geometry.index_count,geometry.vertices,first,triangle_indices)) return;
+    vec3 bary=hit.barycentrics[lane].xyz;
+    if (!finite4(vec4(bary,1)) || abs(bary.x+bary.y+bary.z)<1e-20) return;
+    bary/=bary.x+bary.y+bary.z;
+    ClipVertices clip=ClipVertices(geometry.clip);
+    VaryingWords attributes=VaryingWords(geometry.varyings);
+    vec4 a,b,c;
+    if (evaluate) {
+        VertexOutputs vertices=VertexOutputs(geometry.varyings);
+        a=vertices.data[0].position;b=vertices.data[1].position;c=vertices.data[2].position;
+    } else { a=clip.positions[triangle_indices.x];b=clip.positions[triangle_indices.y];c=clip.positions[triangle_indices.z]; }
+    vec4 position=a*bary.x+b*bary.y+c*bary.z;
+    if (!finite4(position) || position.w==0) return;
+    vec3 screen_bary=bary*vec3(a.w,b.w,c.w)/position.w;
+    for (uint location=0;location<32;location++) for (uint component=0;component<4;component++) {
+        uint mode=geometry.modes[location][component],offset=geometry.offsets[location][component];
+        if (mode==0xffffffffu) continue;
+        if (offset%4!=0 || offset>geometry.stride-4) return;
+        uint at=offset/4,step=geometry.stride/4;
+        uint value;
+        if ((mode&1)!=0) value=attributes.words[at+triangle_indices[geometry.provoking]*step];
+        else {
+            vec3 values=uintBitsToFloat(uvec3(attributes.words[at+triangle_indices.x*step],attributes.words[at+triangle_indices.y*step],attributes.words[at+triangle_indices.z*step]));
+            value=floatBitsToUint(dot(values,(mode&2)!=0?screen_bary:bary));
+        }
+        inputs[index].attributes[location][component]=value;
+    }
+    vec3 fragment=position.xyz/position.w*geometry.viewport_scale.xyz+geometry.viewport_bias.xyz;
+    inputs[index].attributes[32]=floatBitsToUint(vec4(fragment,1/position.w));
+    inputs[index].attributes[33]=uvec4(hit.identity.z,1,hit.identity.w,lane==0?0:1);
+}

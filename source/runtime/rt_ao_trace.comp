@@ -1,0 +1,51 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#include "rt_sampling.glsl"
+#include "rt_world_space.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform accelerationStructureEXT scene;
+layout(binding=1) uniform sampler2D packedDepth;
+layout(binding=2) uniform sampler2D packedNormal;
+layout(binding=3,rg8) uniform image2D ambientMask;
+layout(push_constant) uniform Parameters {
+    vec4 projection; // inverse XY and raster jitter in full-resolution pixels
+    vec4 depthDecode;
+    vec4 quality; // radius in world units, bias, strength, sample count
+    vec4 options; // x selects native fallback
+    vec4 worldRow0;
+    vec4 worldRow1;
+    vec4 worldRow2;
+} p;
+void main() {
+    ivec2 pixel=ivec2(gl_GlobalInvocationID.xy), size=imageSize(ambientMask);
+    if (any(greaterThanEqual(pixel,size))) return;
+    ivec2 full=textureSize(packedDepth,0);
+    ivec2 at=min(ivec2((vec2(pixel)+0.5)*vec2(full)/vec2(size)),full-1);
+    float z=dot(texelFetch(packedDepth,at,0).rgb,p.depthDecode.xyz);
+    if (z>=-0.01 || isnan(z) || isinf(z)) return;
+    vec2 ndc=(vec2(at)+0.5-p.projection.zw)/vec2(full)*2.0-1.0;
+    ndc.y=-ndc.y;
+    vec3 origin=rt_world_position(vec3(ndc*p.projection.xy*(-z),z),p.worldRow0,p.worldRow1,p.worldRow2);
+    // The native lighting decodes RG16F as view-space normal XY with positive Z.
+    vec2 xy=texelFetch(packedNormal,at,0).rg;
+    vec3 normal=normalize(vec3(xy,sqrt(abs(1.0-dot(xy,xy)))));
+    normal=normalize(rt_world_direction(normal,p.worldRow0,p.worldRow1,p.worldRow2));
+    if (any(isnan(normal)) || any(isinf(normal))) return;
+    vec3 axis=abs(normal.z)<0.95 ? vec3(0,0,1) : vec3(1,0,0);
+    vec3 u=normalize(cross(axis,normal)),v=cross(normal,u);
+    uint count=uint(p.quality.w);
+    float visible=0.0;
+    for (uint i=0u;i<count;i++) {
+        vec3 direction=rt_hemisphere(i,count,normal,u,v);
+        rayQueryEXT ray;
+        rayQueryInitializeEXT(ray,scene,gl_RayFlagsTerminateOnFirstHitEXT|gl_RayFlagsOpaqueEXT,3,
+                             origin+normal*p.quality.y,0.001,direction,p.quality.x);
+        while(rayQueryProceedEXT(ray)) {}
+        visible+=rayQueryGetIntersectionTypeEXT(ray,true)==gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+    }
+    visible=mix(1.0,visible/float(count),p.quality.z);
+    vec4 old=imageLoad(ambientMask,pixel);
+    old.r=p.options.x>0.5 ? min(old.r,visible) : visible;
+    imageStore(ambientMask,pixel,old); // other native channels retain their meaning
+}

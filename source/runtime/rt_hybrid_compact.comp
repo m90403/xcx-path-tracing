@@ -1,0 +1,45 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "rt_hybrid_native.glsl"
+layout(local_size_x=64) in;
+void main() {
+    uint linear=gl_GlobalInvocationID.x;
+    if (linear>=p.tile.y || linear>=pixelMap.values.length()) return;
+    // Keep neighbours together through receiver, history/filter and compose.
+    // One 64-lane group covers 8x8 pixels instead of 64x1. Preserve linear
+    // addressing for partial screens and dimensions with edge groups.
+    if (((p.tile.z|p.tile.w)&7u)==0u && p.tile.y==p.tile.z*p.tile.w) {
+        uint across=p.tile.z>>3,block=linear>>6,lane=linear&63u;
+        linear=((block/across)*8u+(lane>>3))*p.tile.z+(block%across)*8u+(lane&7u);
+    }
+    ivec2 pixel=ivec2(linear%p.tile.z,linear/p.tile.z);
+    if (!rtNativeCovered(pixel)) return;
+    float distance=rtNativeDistance(texelFetch(packedDepth,pixel,0));
+    if (!(distance>0.01) || isnan(distance) || isinf(distance)) return;
+    // Bit 0 of the tile start: half-rate path tracing. Pixels of this frame's
+    // checkerboard colour (bit 1) go to the traced list, the others to the
+    // second list, which only takes the reprojected history.
+    bool hold=(p.tile.x&1u)!=0u && (uint(pixel.x+pixel.y)&1u)!=((p.tile.x>>1)&1u);
+    // Bits 16 to 31: a view distance in metres beyond which a pixel is traced at a quarter of the frames instead
+    // of half (0: none). Such a pixel keeps its turns for as many of them as there are path kinds (bits 2 and 3)
+    // and passes the same number, so every kind is still sampled; 2x2 blocks alternate, so that half of the far
+    // pixels are traced at any time. Bits 4 to 15: the frame number.
+    uint far=p.tile.x>>16;
+    if (!hold && (p.tile.x&1u)!=0u && far!=0u && distance>float(far)) {
+        uint kinds=max((p.tile.x>>2)&3u,1u),turn=(((p.tile.x>>4)&0xfffu)+(uint(pixel.x+pixel.y)&1u))>>1;
+        uint block=uint(pixel.x>>1)+uint(pixel.y>>1);
+        // The extended rates receive the full-frame phase from the CPU.
+        // Adjacent 2x2 blocks advance by one phase, including at frame 4096.
+        if (p.fog.x==3.0) hold=(block+uint(p.fog.y))%3u!=0u;
+        else if (p.fog.x==4.0) hold=((block+uint(p.fog.y))&3u)!=0u;
+        else hold=((turn/kinds+block)&1u)!=0u;
+    }
+    if (hold) {
+        uint full=p.tile.z*p.tile.w;
+        if (2u*full>=pixelMap.values.length()) return;
+        uint held=atomicAdd(pixelMap.values[2u*full],1u);
+        pixelMap.values[full+held]=linear;return;
+    }
+    uint slot=atomicAdd(pixelMap.count,1u);
+    pixelMap.values[slot]=linear;
+}

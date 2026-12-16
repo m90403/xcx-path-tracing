@@ -1,0 +1,555 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "rt_geometry_indices.glsl"
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_opacity_micromap : require
+#extension GL_NV_compute_shader_derivatives : require
+layout(local_size_x=2,local_size_y=2,local_size_z=8,derivative_group_quadsNV) in;
+uint rt_quad;
+struct Ray { vec4 origin,direction,dx_origin,dx_direction,dy_origin,dy_direction;uvec4 identity; };
+struct Instance { uint64_t positions;uint vertices,first_draw,draws,stride;uvec2 pad;uint64_t indices;uint index_count,flags;vec4 model[3]; };
+struct Draw { uint first_vertex,vertices,material,batch;uvec4 flags; };
+struct Hit { vec4 barycentrics[4];uvec4 identity; };
+struct Result { Hit hit;vec4 position,normal;uvec4 state; };
+#include "rt_material_geometry.glsl"
+#include "rt_material_layers.glsl"
+#ifdef RT_NATIVE_VERTEX
+#define Words FetchWords
+#define Inputs FetchInputs
+#include "rt_vertex_fetch.glsl"
+#undef Inputs
+#undef Words
+uvec4 rt_vertex_inputs[34];
+uvec4 rt_vertex_outputs[33];
+shared uvec4 quad_vertices[8][3][33];
+#define candidate_vertices quad_vertices[rt_quad]
+void rt_evaluate_vertex() { rt_vertex_outputs[32]=rt_vertex_inputs[0]; }
+#endif
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Rays { Ray values[]; };
+layout(buffer_reference,std430,buffer_reference_align=8) readonly buffer Instances { Instance values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Draws { Draw values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) buffer Results { Result values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Geometries { Geometry values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) writeonly buffer FinalMaterials { uvec4 values[][9]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer ClipVertices { vec4 values[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer Words { uint values[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer Position { float x,y,z; };
+// These two variables and invocation builtins are linked to the native wrapper.
+struct Inputs { uvec4 values[32][34]; };
+struct Outputs { uvec4 values[32][9]; };
+shared Inputs inputs;
+shared Outputs outputs;
+layout(set=2,binding=3,std430) readonly buffer Parameters {
+    uint64_t rays,instances,draws,geometry,results,materials;
+    uint count,instance_count,draw_count,geometry_count,batch,mask;
+    uint caster_filter,pad;
+    uint64_t layers;uint layer_capacity,layer_reserved;
+    vec4 world[3];
+    uint64_t candidates;uint candidate_words,candidate_reserved;
+    uint64_t compact_rays;uint64_t resource_map;
+} p;
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer CompactRays { uvec4 command;uint indices[]; };
+#include "rt_candidate_mask.glsl"
+layout(set=2,binding=4) uniform accelerationStructureEXT scene;
+uvec3 rt_group;
+uint rt_local;
+uint rt_ray_index;
+#ifdef RT_RESOURCE_TABLE
+// The native vertex and fragment functions import this same per-invocation
+// selector. Every lane of the derivative quad receives the candidate's slot.
+uint rt_resource_index;
+#ifdef RT_MATERIAL_BANK_COUNT
+// The linked dispatcher selects an exact native program per derivative quad.
+// Shared input/output scratch is canonical across every function in the bank.
+uint rt_program;
+layout(constant_id=1480800259) const uint rt_bank_count=RT_MATERIAL_BANK_COUNT;
+shared uint quad_candidate_program[8];
+#define candidate_program quad_candidate_program[rt_quad]
+#endif
+layout(buffer_reference,std430,buffer_reference_align=8) readonly buffer ResourceMap { uvec2 values[]; };
+shared uint quad_candidate_resource[8];
+#define candidate_resource quad_candidate_resource[rt_quad]
+#endif
+// Replaced by an imported function before linking the original material.
+void rt_evaluate() { outputs.values[rt_group.x*4+rt_local][8]=uvec4(0); }
+bool finite3(vec3 v) { return !any(isnan(v)) && !any(isinf(v)); }
+bool finite4(vec4 v) { return !any(isnan(v)) && !any(isinf(v)); }
+vec3 vertex(Instance instance,uint index,mat4x3 model) {
+    Position v=Position(instance.positions+uint64_t(index)*uint64_t(instance.stride));
+    return model*vec4(v.x,v.y,v.z,1);
+}
+vec3 planeBary(vec3 origin,vec3 direction,vec3 a,vec3 e1,vec3 e2,vec3 normal,vec3 fallback) {
+    float denominator=dot(normal,direction);if (abs(denominator)<1e-20) return fallback;
+    vec3 point=origin+direction*(dot(normal,a-origin)/denominator)-a;
+    float aa=dot(e1,e1),ab=dot(e1,e2),bb=dot(e2,e2),det=aa*bb-ab*ab;
+    if (!(abs(det)>1e-30)) return fallback;
+    float x=(dot(point,e1)*bb-dot(point,e2)*ab)/det;
+    float y=(dot(point,e2)*aa-dot(point,e1)*ab)/det;
+    vec3 bary=vec3(1-x-y,x,y);return finite3(bary)?bary:fallback;
+}
+void gather(Geometry geometry,uint first,vec3 bary,bool front,uint index,uint lane,uint pixel,uint input_mask) {
+    for (uint i=0;i<34;i++) inputs.values[index][i]=uvec4(0);
+    uvec3 triangle_indices;
+    bool native_vertex=false;
+#ifdef RT_NATIVE_VERTEX
+    native_vertex=geometry.vertex_source!=0ul;
+#endif
+    if ((!native_vertex && (geometry.clip==0ul || geometry.varyings==0ul)) || !rt_triangle_indices(geometry.indices,geometry.index_count,geometry.vertices,first,triangle_indices) ||
+        geometry.provoking>2 || geometry.stride<4 || geometry.stride%4!=0 ||
+        !finite3(bary) || abs(bary.x+bary.y+bary.z)<1e-20) return;
+    bary/=bary.x+bary.y+bary.z;
+    ClipVertices clip=ClipVertices(geometry.clip);
+    Words attributes=Words(geometry.varyings);
+    vec4 a,b,c;
+#ifdef RT_NATIVE_VERTEX
+    if (native_vertex) {
+        a=uintBitsToFloat(candidate_vertices[0][32]);b=uintBitsToFloat(candidate_vertices[1][32]);c=uintBitsToFloat(candidate_vertices[2][32]);
+    } else
+#endif
+    { a=clip.values[triangle_indices.x];b=clip.values[triangle_indices.y];c=clip.values[triangle_indices.z]; }
+    vec4 position=a*bary.x+b*bary.y+c*bary.z;
+    if (!finite4(position) || position.w==0) return;
+    vec3 screen_bary=bary*vec3(a.w,b.w,c.w)/position.w;
+    for (uint location=0;location<32;location++) for (uint component=0;component<4;component++) {
+        if ((input_mask&(1u<<location))==0u) continue;
+        uint mode=geometry.modes[location][component],offset=geometry.offsets[location][component];
+        if (mode==0xffffffffu) continue;
+        if (offset%4!=0 || offset>geometry.stride-4) return;
+        uint at=offset/4,step=geometry.stride/4,value;
+        uvec3 bits;
+#ifdef RT_NATIVE_VERTEX
+        if (native_vertex) {
+            if (at>=128) return;
+            bits=uvec3(candidate_vertices[0][at/4][at%4],candidate_vertices[1][at/4][at%4],candidate_vertices[2][at/4][at%4]);
+        } else
+#endif
+        bits=uvec3(attributes.values[at+triangle_indices.x*step],attributes.values[at+triangle_indices.y*step],attributes.values[at+triangle_indices.z*step]);
+        if ((mode&1)!=0) value=bits[geometry.provoking];
+        else {
+            vec3 values=uintBitsToFloat(bits);
+            value=floatBitsToUint(dot(values,(mode&2)!=0?screen_bary:bary));
+        }
+        inputs.values[index][location][component]=value;
+    }
+    vec3 fragment=position.xyz/position.w*geometry.viewport_scale.xyz+geometry.viewport_bias.xyz;
+    inputs.values[index][32]=floatBitsToUint(vec4(fragment,1/position.w));
+    inputs.values[index][33]=uvec4(front?1:0,1,pixel,lane==0?0:1);
+}
+#ifdef RT_BANK_LINKED_PREPARE
+// The worker specializes this switch per native input interface before linking.
+// Barriers remain in processRay, outside material-dependent control flow.
+void rt_bank_gather(Geometry geometry,uint first,vec3 bary,bool front,uint index,uint lane,uint pixel) {
+    uint mask=rt_program;
+    gather(geometry,first,bary,front,index,lane,pixel,mask);
+}
+#endif
+shared vec3 quad_a[8],quad_b[8],quad_c[8];
+#define candidate_a quad_a[rt_quad]
+#define candidate_b quad_b[rt_quad]
+#define candidate_c quad_c[rt_quad]
+shared vec2 quad_candidate_bary[8];
+#define candidate_bary quad_candidate_bary[rt_quad]
+shared uvec4 quad_candidate_meta[8];
+#define candidate_meta quad_candidate_meta[rt_quad]
+shared float quad_candidate_distance[8];
+#define candidate_distance quad_candidate_distance[rt_quad]
+shared uint quad_candidate_active[8];
+#define candidate_active quad_candidate_active[rt_quad]
+shared uint quad_candidate_batch[8];
+#define candidate_batch quad_candidate_batch[rt_quad]
+shared uint quad_candidate_layer[8];
+#define candidate_layer quad_candidate_layer[rt_quad]
+shared uvec2 quad_candidate_primitive[8];
+#define candidate_primitive quad_candidate_primitive[rt_quad]
+layout(buffer_reference,std430,buffer_reference_align=4) buffer BakeWordsEarly { uint values[]; };
+rayQueryEXT q;
+// Opacity bake (RT_TRAVERSAL_BAKE in candidate_reserved). The "ray" is one micro-triangle of a cut-out draw's
+// first instance and the candidates are sample points inside it, so the native program decides exactly as it does
+// for a ray. Reused parameter fields: rays = number of the first micro-triangle of this dispatch, layers = the
+// draw's micromap data, layer_capacity = ray instance, layer_reserved = the draw's first triangle in that
+// instance, mask = subdivision level | samples<<8.
+const uint RT_TRAVERSAL_BAKE=0x20000000u;
+// Diagnostic counters (XCX_RT_COUNTERS=1): sixteen words at word layer_reserved of the candidate buffer.
+// 0 rays traced, 1 rays that evaluated a candidate, 2 candidates evaluated, 3 accepted as a surface, 4 accepted as
+// a blended layer, 5 rejected, 6 candidates the hardware returned, 7 rounds of the workgroup loop (per quad),
+// 8 candidates dropped before evaluation.
+const uint RT_TRAVERSAL_COUNT=0x08000000u;
+bool rt_counting;
+void rtCount(uint slot) { if (rt_counting) atomicAdd(BakeWordsEarly(p.candidates+uint64_t(p.layer_reserved)*4ul).values[slot],1u); }
+layout(buffer_reference,std430,buffer_reference_align=4) buffer BakeWords { uint values[]; };
+// Vulkan specification reference code (Khronos Vulkan-Docs, VK_EXT_opacity_micromap "Reference Code", CC-BY-4.0),
+// index of the micro-triangle that holds barycentrics (u,v) at a subdivision level. 4-state data: two bits at
+// bit offset index*2 from the triangle's dataOffset, LSB first. 2-state: one bit at offset index.
+uint rtOmmIndex(float u,float v,uint level) {
+    u=clamp(u,0.0,1.0);v=clamp(v,0.0,1.0);
+    uint iu,iv,iw;
+    float fu=u*float(1u<<level),fv=v*float(1u<<level);
+    iu=uint(fu);iv=uint(fv);
+    float uf=fu-float(iu),vf=fv-float(iv);
+    if (iu>=(1u<<level)) iu=(1u<<level)-1u;
+    if (iv>=(1u<<level)) iv=(1u<<level)-1u;
+    uint iuv=iu+iv;
+    if (iuv>=(1u<<level)) iu-=iuv-(1u<<level)+1u;
+    iw=~(iu+iv);
+    if (uf+vf>=1.0 && iuv<(1u<<level)-1u) --iw;
+    uint b0=~(iu^iw);
+    b0&=((1u<<level)-1u);
+    uint t=(iu^iv)&b0;
+    uint f=t;
+    f^=f>>1u;f^=f>>2u;f^=f>>4u;f^=f>>8u;
+    uint b1=((f^iu)&~b0)|t;
+    b0=(b0|(b0<<8u))&0x00ff00ffu;b0=(b0|(b0<<4u))&0x0f0f0f0fu;b0=(b0|(b0<<2u))&0x33333333u;b0=(b0|(b0<<1u))&0x55555555u;
+    b1=(b1|(b1<<8u))&0x00ff00ffu;b1=(b1|(b1<<4u))&0x0f0f0f0fu;b1=(b1|(b1<<2u))&0x33333333u;b1=(b1|(b1<<1u))&0x55555555u;
+    return b0|(b1<<1u);
+}
+bool bake_mode;
+uint bake_cursor,bake_triangle,bake_seen,bake_accepted,bake_answers,bake_layers;
+vec2 bake_corner[3];
+void rtBakeSetup(uint index) {
+    uint level=p.mask&255u,n=1u<<level,cells=n*n;
+    uint item=uint(p.rays)+index,cell=item%cells;bake_triangle=item/cells;
+    // Rows of the grid: row r starts at cell r*(2n-r) and holds 2(n-r)-1 micro-triangles.
+    uint r=uint(float(n)-sqrt(max(float(cells)-float(cell),0.0)));
+    r=min(r,n-1u);
+    while (r>0u && r*(2u*n-r)>cell) r--;
+    while (r+1u<n && (r+1u)*(2u*n-(r+1u))<=cell) r++;
+    uint c=cell-r*(2u*n-r),column=c>>1;
+    if ((c&1u)==0u) { bake_corner[0]=vec2(column,r);bake_corner[1]=vec2(column+1u,r);bake_corner[2]=vec2(column,r+1u); }
+    else { bake_corner[0]=vec2(column+1u,r);bake_corner[1]=vec2(column+1u,r+1u);bake_corner[2]=vec2(column,r+1u); }
+    for (uint i=0u;i<3u;i++) bake_corner[i]/=float(n);
+    bake_cursor=0u;bake_seen=0u;bake_accepted=0u;bake_answers=0u;bake_layers=0u;
+}
+void rtBakeStore() {
+    uint level=p.mask&255u,cells=1u<<(2u*level);
+    vec2 centre=(bake_corner[0]+bake_corner[1]+bake_corner[2])/3.0;
+    // Exact mode: 0 every sample rejected, 3 (unknown, opaque) anything else; the native program then decides
+    // every ray that meets the cell. Decided mode (bit 16 of mask): a cell whose samples were all accepted is
+    // opaque and the hardware commits it; one whose samples were all rejected is transparent; a cell with both
+    // (the outline of a leaf or blade) stays unknown and the cut-out program decides each ray, as the four-state
+    // micromaps of the reference path tracers do. Deciding such a cell by its majority (the first version of
+    // this mode, a two-state map) drew grass and leaves as blocks of whole cells: blocky dark shadows on the ground.
+    // A cell no sample answered for, or one of a blended layer, stays unknown too.
+    // The two unknown states say which way the majority went (2 mostly transparent, 3 mostly opaque): a ray that
+    // forces the two-state reading (diffuse bounce rays) gets that answer from the hardware.
+    uint state=bake_seen==2u?0u:3u;
+    if (state!=0u && (p.mask&0x10000u)!=0u && bake_answers!=0u && bake_layers==0u)
+        state=bake_accepted==bake_answers?1u:bake_accepted*2u>=bake_answers?3u:2u;
+    uint bit=(bake_triangle*cells+rtOmmIndex(centre.x,centre.y,level))*2u;
+    if (state!=0u) atomicOr(BakeWords(p.layers).values[bit>>5],state<<(bit&31u));
+}
+bool cached_candidates;
+uint cached_cursor,cached_count;
+float cached_maximum;
+bool rt_dropped=false;uint rt_last_instance=0u;
+bool nextCandidate(vec3 direction, bool skipHair) {
+    for (;;) {
+        if (rt_dropped) { rtCount(8u);rt_dropped=false; }
+        RtCachedCandidate cached;
+        uint instance_id,triangle;
+        vec2 bake_point=vec2(0);
+        if(bake_mode) {
+            uint samples=(p.mask>>8)&255u;
+            if(bake_cursor>=samples)return false;
+            vec2 centre=(bake_corner[0]+bake_corner[1]+bake_corner[2])/3.0;
+            // The centre, then points towards the three corners.
+            bake_point=bake_cursor==0u?centre:mix(centre,bake_corner[(bake_cursor-1u)%3u],bake_cursor<4u?0.8:0.4);
+            bake_cursor++;
+            instance_id=p.layer_capacity;triangle=p.layer_reserved+bake_triangle;
+        } else if(cached_candidates) {
+            if(cached_cursor>=cached_count)return false;
+            cached=rtCandidateCache(p.candidates,p.candidate_reserved,p.candidate_words,p.count,rt_ray_index).entries[cached_cursor++];
+            if(cached.hit.z>cached_maximum)continue;
+            instance_id=cached.identity.y;triangle=cached.identity.z;
+        } else {
+            if(!rayQueryProceedEXT(q))return false;
+            if(rayQueryGetIntersectionTypeEXT(q,false)!=gl_RayQueryCandidateIntersectionTriangleEXT)continue;
+            rtCount(6u);rt_dropped=true;
+            rt_last_instance=min(p.instance_count-1u-min(rayQueryGetIntersectionInstanceIdEXT(q,false),p.instance_count-1u),31u);rtCount(16u+rt_last_instance);
+            instance_id=rayQueryGetIntersectionInstanceIdEXT(q,false);triangle=rayQueryGetIntersectionPrimitiveIndexEXT(q,false);
+        }
+        if (instance_id>=p.instance_count || triangle>0xffffffffu/3) continue;
+        Instance instance=Instances(p.instances).values[instance_id];uint first=triangle*3;
+        uvec3 triangle_indices;
+        if (instance.positions==0ul || instance.stride<12 || instance.stride%4!=0 ||
+            instance.first_draw>p.draw_count || instance.draws>p.draw_count-instance.first_draw) continue;
+        uint low=instance.first_draw,high=low+instance.draws;Draws draws=Draws(p.draws);
+        while (low<high) { uint middle=low+(high-low)/2;if (draws.values[middle].first_vertex<=first) low=middle+1;else high=middle; }
+        if (low==instance.first_draw) continue;
+        Draw draw=draws.values[low-1];uint relative=first-draw.first_vertex;
+        if ((draw.flags.x&8)!=0 || (p.caster_filter!=0 && ((draw.flags.x&4)!=0)!=(p.caster_filter==1))) continue;
+        if (draw.vertices<3 || relative>draw.vertices-3 || draw.material>=p.geometry_count || (draw.flags.x&1)==0) continue;
+#ifdef RT_RESOURCE_TABLE
+        if (p.resource_map==0ul || (!bake_mode && (p.candidates==0ul || draw.batch>=CandidateMask(p.candidates).words[0]))) continue;
+        uvec2 resource_entry=ResourceMap(p.resource_map).values[draw.batch];
+#ifdef RT_MATERIAL_BANK_COUNT
+        if ((resource_entry.y&0x80000000u)==0u || resource_entry.x>=rt_bank_count) continue;
+#else
+        if ((resource_entry.y&0x80000000u)!=0u || resource_entry.x!=p.batch) continue;
+#endif
+#else
+        if (draw.batch!=p.batch) continue;
+#endif
+        if (!rt_triangle_indices(instance.indices,instance.index_count,instance.vertices,first,triangle_indices)) continue;
+        vec3 a,b,c;
+        if(cached_candidates){a=cached.a.xyz;b=cached.b.xyz;c=cached.c.xyz;}
+        else if(bake_mode) {
+            mat4x3 model=mat4x3(1.0);
+            a=vertex(instance,triangle_indices.x,model);b=vertex(instance,triangle_indices.y,model);c=vertex(instance,triangle_indices.z,model);
+        } else {
+            mat4x3 model=rayQueryGetIntersectionObjectToWorldEXT(q,false);
+            a=vertex(instance,triangle_indices.x,model);b=vertex(instance,triangle_indices.y,model);c=vertex(instance,triangle_indices.z,model);
+        }
+        vec3 e1=b-a,e2=c-a,n=cross(e1,e2);if (!finite3(n) || !(dot(n,n)>0)) continue;
+        Geometry geometry=Geometries(p.geometry).values[draw.material];
+        if (p.pad==1u) {
+            if (p.layers==0ul || (geometry.flags&((63u<<26)|(63u<<8)))==0u) continue;
+            RtMaterialLayers layers=rtLayers(p.layers,rt_ray_index,p.layer_capacity);
+            uint selected=p.layer_capacity;
+            for (uint i=0u;i<min(layers.header.x,p.layer_capacity);i++)
+                if (layers.values[i].identity.y==draw.material && layers.values[i].identity.z==instance_id &&
+                    layers.values[i].identity.w==triangle) { selected=i;break; }
+            if (selected==p.layer_capacity) continue;
+            candidate_layer=selected;
+        }
+        bool front=bake_mode?true:cached_candidates?cached.draw.z!=0u:rayQueryGetIntersectionFrontFaceEXT(q,false);
+        if (bake_mode) direction=-n;
+        if ((geometry.flags&16u)!=0u) front=(dot(n,direction)<0.0)!=((geometry.flags&8u)!=0u);
+        // Forward layers represent the original visible surfaces. Counting a
+        // culled side again changes their opacity. Opaque visibility remains
+        // two-sided to retain closed blockers in sun/AO shadow queries.
+        if ((geometry.flags&1u)!=0u && (geometry.flags&(front?2u:4u))!=0u) continue;
+        // rt_ray_draw.glsl rtRayDrawOwnCutout: a shadow ray passes a moving object's cut-out cards right at its start.
+        if (!bake_mode && (p.candidate_reserved&2u)!=0u && skipHair && (draw.flags.x&5u)==5u &&
+            (cached_candidates?cached.hit.z:rayQueryGetIntersectionTEXT(q,false))<0.3) continue;
+        candidate_a=a;candidate_b=b;candidate_c=c;
+        candidate_bary=bake_mode?bake_point:cached_candidates?cached.hit.xy:rayQueryGetIntersectionBarycentricsEXT(q,false);
+        candidate_meta=uvec4(draw.material,relative,front?1:0,draw.flags.x);
+        candidate_batch=draw.batch;
+#ifdef RT_RESOURCE_TABLE
+        candidate_resource=resource_entry.y&0x7fffffffu;
+#ifdef RT_MATERIAL_BANK_COUNT
+        candidate_program=resource_entry.x;
+#endif
+#endif
+        candidate_primitive=uvec2(instance_id,triangle);
+        candidate_distance=bake_mode?0.0:cached_candidates?cached.hit.z:rayQueryGetIntersectionTEXT(q,false);return true;
+    }
+    return false;
+}
+void processRay(uint index,bool enabled) {
+    // All peer-lane reads stay in this quad's shared records. Global ray slots
+    // still address results/layers; the native wrapper sees local scratch IDs.
+    uint io_slot=rt_quad;
+    rt_group=uvec3(io_slot,0,0);rt_local=gl_LocalInvocationIndex&3u;rt_ray_index=index;
+    uint lane=rt_local;
+    Ray ray;Result previous;float maximum=0.0;
+    bake_mode=(p.candidate_reserved&RT_TRAVERSAL_BAKE)!=0u;
+    rt_counting=!bake_mode && (p.candidate_reserved&RT_TRAVERSAL_COUNT)!=0u && lane==0u;rt_dropped=false;
+    if (bake_mode) {
+        ray.origin=ray.direction=ray.dx_origin=ray.dx_direction=ray.dy_origin=ray.dy_direction=vec4(0);ray.identity=uvec4(0);
+        if (lane==0 && enabled) rtBakeSetup(index);
+    } else if (enabled) {
+#ifdef RT_MATERIAL_BANK_COUNT
+        // No per-program scan: an unclassified ray is cheap, and nextCandidate
+        // checks membership against the original draw's bank entry. This also
+        // supports rays whose candidates span several original material slots.
+#else
+        if (p.candidates!=0ul && !rtCandidateContains(p.candidates,p.candidate_reserved,p.candidate_words,index,p.batch)) enabled=false;
+#endif
+        if (enabled) {
+            rtCount(9u);
+            ray=Rays(p.rays).values[index];previous=Results(p.results).values[index];
+            if (previous.state.x==3u) rtCount(10u);
+            if (!(ray.origin.w>ray.direction.w)) rtCount(15u);
+            if ((p.candidate_reserved&2u)!=0u && previous.state.x!=0u) enabled=false;
+            if (!finite3(ray.origin.xyz) || !finite3(ray.direction.xyz) || !(dot(ray.direction.xyz,ray.direction.xyz)>0) ||
+                isnan(ray.origin.w) || isinf(ray.origin.w) || !(ray.origin.w>ray.direction.w) || !(ray.direction.w>=0)) enabled=false;
+            maximum=previous.state.x!=0 && previous.position.w>0?min(ray.origin.w,previous.position.w):ray.origin.w;
+            if (!(maximum>ray.direction.w)) enabled=false;
+        }
+    }
+    // The first query already resolved opaque geometry. Mixed captured pages
+    // remain forced nonopaque and retain the exact per-draw checks above.
+    bool hardwareOpacity=(p.candidate_reserved&4u)!=0u;
+    uint queryFlags=hardwareOpacity?gl_RayFlagsCullOpaqueEXT:gl_RayFlagsNoOpaqueEXT;
+    uint queryMask=p.mask;
+    if (hardwareOpacity) queryMask&=(p.caster_filter==1u?32u:p.caster_filter==2u?16u:48u)|64u;
+    if ((p.candidate_reserved&2u)!=0u) queryMask&=~64u; // grass casts no shadow (RT_RAY_MASK_UNSHADOWING)
+    // Discarded texels and forward layers are never confirmed. Any accepted
+    // non-forward hit blocks visibility regardless of intersection ordering.
+    if ((p.candidate_reserved&2u)!=0u) queryFlags|=gl_RayFlagsTerminateOnFirstHitEXT;
+    // As rt_ray_queue.comp: a diffuse bounce ray takes an outline cell by its majority.
+    if (hardwareOpacity && !bake_mode && (p.candidate_reserved&2u)==0u && ray.dx_direction.w==1.0) queryFlags|=gl_RayFlagsForceOpacityMicromap2StateEXT;
+    cached_candidates=false;cached_cursor=0u;cached_count=0u;cached_maximum=maximum;
+    if(lane==0 && enabled && !bake_mode && p.candidates!=0ul && (p.candidate_reserved&RT_CANDIDATE_CACHE_FLAG)!=0u) {
+        cached_count=rtCandidateCache(p.candidates,p.candidate_reserved,p.candidate_words,p.count,index).header.x;
+        cached_candidates=cached_count<=RT_CANDIDATE_CACHE_CAPACITY;
+    }
+    bool baking=bake_mode && lane==0 && enabled;
+    if (lane==0 && enabled && !bake_mode) rtCount(0u);
+    if (lane==0 && enabled && !cached_candidates && !bake_mode) rayQueryInitializeEXT(q,scene,queryFlags,queryMask,ray.origin.xyz,ray.direction.w,ray.direction.xyz,maximum);
+    Result best=previous;uvec4 bestMaterial[9];bool found=false;
+    uint candidate_evaluated=0u;
+    // Only lane zero traverses. It broadcasts each candidate to the quad; no
+    // assumption is made about traversal ordering across separate invocations.
+    for (;;) {
+        if (lane==0) {
+            // Bits 16..23 of candidate_reserved bound the cut-out candidates one ray evaluates (zero: no bound).
+            // A ray that reaches the bound keeps the nearest surface found so far and passes what is left.
+            uint candidate_cap=bake_mode?0u:(p.candidate_reserved>>16)&255u;
+            if (candidate_cap!=0u && candidate_evaluated>=candidate_cap) enabled=false;
+            rtCount(7u);
+            candidate_active=enabled && nextCandidate(ray.direction.xyz,ray.dy_origin.w>=0)?1u:0u;
+            if(candidate_active==0u)enabled=false;else { rt_dropped=false;if (candidate_evaluated==0u) rtCount(1u);rtCount(2u);if (rt_last_instance<16u) rtCount(48u+rt_last_instance);candidate_evaluated++; }
+        }
+        barrier();
+        bool any_active=false;for(uint i=0u;i<8u;i++) any_active=any_active || quad_candidate_active[i]!=0u;
+        if (!any_active) break;
+        // Inactive quads participate in every workgroup barrier, but never
+        // access a ray or scratch slot. Native derivatives stay inside each quad.
+        Geometry geometry;vec3 n,center,bary,direction;bool front;
+        if (candidate_active!=0u) {
+#ifdef RT_RESOURCE_TABLE
+            rt_resource_index=candidate_resource;
+#ifdef RT_MATERIAL_BANK_COUNT
+            rt_program=candidate_program;
+#endif
+#endif
+            vec3 a=candidate_a,b=candidate_b,c=candidate_c;
+            vec3 e1=b-a,e2=c-a;n=cross(e1,e2);
+            center=vec3(1-candidate_bary.x-candidate_bary.y,candidate_bary);
+            vec3 origin=ray.origin.xyz;direction=ray.direction.xyz;
+            if ((lane&1)!=0) { origin+=ray.dx_origin.xyz-ray.origin.xyz;direction+=ray.dx_direction.xyz-ray.direction.xyz; }
+            if ((lane&2)!=0) { origin+=ray.dy_origin.xyz-ray.origin.xyz;direction+=ray.dy_direction.xyz-ray.direction.xyz; }
+            bary=lane==0 || bake_mode?center:planeBary(origin,direction,a,e1,e2,n,center);
+            if (bake_mode) direction=-n;
+            front=candidate_meta.z!=0;
+            geometry=Geometries(p.geometry).values[candidate_meta.x];
+#ifdef RT_NATIVE_VERTEX
+            if (geometry.vertex_source!=0ul) {
+                if (lane<3) {
+                    Input vertex_input=rt_fetch_vertex(Fetch(geometry.vertex_source),candidate_meta.y+lane);
+                    for (uint j=0;j<32;j++) rt_vertex_inputs[j]=vertex_input.attributes[j];
+                    rt_vertex_inputs[32]=vertex_input.indices;rt_vertex_inputs[33]=vertex_input.draw;
+                    rt_evaluate_vertex();
+                    for (uint j=0;j<33;j++) candidate_vertices[lane][j]=rt_vertex_outputs[j];
+                }
+            }
+#endif
+        }
+        barrier();
+        if (candidate_active!=0u) {
+#ifdef RT_BANK_LINKED_PREPARE
+            rt_bank_gather(geometry,candidate_meta.y,bary,front,io_slot*4+lane,lane,ray.identity.x);
+#else
+            gather(geometry,candidate_meta.y,bary,front,io_slot*4+lane,lane,ray.identity.x,0xffffffffu);
+#endif
+            uint shadow_input=(geometry.flags>>26)&63u;
+            if (shadow_input>0u && shadow_input<=32u) {
+                float visibility=-1.0;
+                if (p.pad==1u) visibility=rtLayers(p.layers,index,p.layer_capacity).values[candidate_layer].normal_shadow.w;
+                inputs.values[io_slot*4+lane][shadow_input-1u]=floatBitsToUint(vec4(visibility));
+            }
+            uint local_input=(geometry.flags>>8)&63u;
+            if (local_input>0u && local_input<=32u) {
+                vec4 light=vec4(-1);
+                if (p.pad==1u) light=rtLayers(p.layers,index,p.layer_capacity).values[candidate_layer].local_light;
+                inputs.values[io_slot*4+lane][local_input-1u]=floatBitsToUint(light);
+            }
+            uint view_input=(geometry.flags>>20)&63u;
+            if (view_input>0u && view_input<=32u) {
+                vec3 view=p.world[0].xyz*direction.x+p.world[1].xyz*direction.y+p.world[2].xyz*direction.z;
+                bool valid=finite3(view) && dot(view,view)>0.0;
+                inputs.values[io_slot*4+lane][view_input-1u]=floatBitsToUint(valid?vec4(normalize(view),1.0):vec4(0));
+            }
+        }
+        memoryBarrierBuffer();barrier();
+        if (candidate_active!=0u) rt_evaluate();
+        memoryBarrierBuffer();barrier();
+        if (candidate_active!=0u) {
+            bool accepted=outputs.values[io_slot*4][8].x!=0;
+            if (lane==0) rtCount(!accepted?5u:(geometry.flags&1u)!=0u?4u:3u);
+            if (bake_mode) {
+                // A forward layer is never an opaque blocker: both kinds seen leaves it unknown.
+                if (lane==0) { bake_seen|=(geometry.flags&1u)!=0u?3u:accepted?1u:2u;bake_answers++;if (accepted) bake_accepted++;if ((geometry.flags&1u)!=0u) bake_layers++; }
+                accepted=false;
+            }
+            if (accepted && (geometry.flags&1u)!=0u) {
+                if (lane==0 && p.layers!=0ul) {
+                    RtMaterialLayer value;
+                    value.identity=uvec4(floatBitsToUint(candidate_distance),candidate_meta.x,candidate_primitive);
+                    value.colour=uintBitsToFloat(outputs.values[io_slot*4][0]);
+                    value.secondary=uintBitsToFloat(outputs.values[io_slot*4][1]);
+                    value.normal_shadow=vec4(normalize(n),-1.0);
+                    uint surface_output=(geometry.flags>>16)&15u;
+                    value.surface=surface_output>0u && surface_output<=8u?uintBitsToFloat(outputs.values[io_slot*4][surface_output-1u]):vec4(0);
+                    value.local_light=vec4(-1);
+                    if (p.pad==1u) {
+                        RtMaterialLayers layers=rtLayers(p.layers,index,p.layer_capacity);
+                        layers.values[candidate_layer].colour=value.colour;
+                        layers.values[candidate_layer].secondary=value.secondary;
+                    } else if ((p.layer_capacity&0x80000000u)!=0u) {
+                        RtShadowTransmission shadow=RtShadowTransmission(p.layers+uint64_t(index)*32ul);
+                        uint count=shadow.header.x;
+                        if (count>=(p.layer_capacity&0x7fffffffu)) shadow.header.y=1u;
+                        else {
+                            vec4 black=rtBlend(geometry.blend,geometry.blend_constant,value.colour,vec4(0,0,0,1),value.secondary);
+                            vec4 white=rtBlend(geometry.blend,geometry.blend_constant,value.colour,vec4(1),value.secondary);
+                            vec3 transmission=white.rgb-black.rgb;
+                            if (!finite3(transmission)) shadow.header.y=1u;
+                            else shadow.value=vec4((count==0u?vec3(1):shadow.value.rgb)*clamp(transmission,0,1),1);
+                            shadow.header.x=count+1u;
+                        }
+                    } else rtLayerAppend(rtLayers(p.layers,index,p.layer_capacity),p.layer_capacity,value);
+                }
+                accepted=false; // forward layers never become an opaque intersection
+            }
+            if (accepted && p.pad==0u) {
+                float distance=candidate_distance;
+                if (lane==0) {
+                    if(cached_candidates) {
+                        cached_maximum=min(cached_maximum,distance);
+                        if((p.candidate_reserved&2u)!=0u)cached_cursor=cached_count;
+                    } else rayQueryConfirmIntersectionEXT(q);
+                }
+                if (!found || distance<best.position.w) {
+                    best.hit.identity=uvec4(candidate_meta.xy,front?1:0,ray.identity.x);
+                    for (uint i=0;i<4;i++) best.hit.barycentrics[i]=vec4(center,0);
+                    best.position=vec4(ray.origin.xyz+distance*ray.direction.xyz,distance);best.normal=vec4(normalize(n),0);
+                    best.state=uvec4((candidate_meta.w&2)!=0?2:1,0,index,candidate_batch);found=true;
+                    for (uint i=0;i<9;i++) bestMaterial[i]=outputs.values[io_slot*4][i];
+                }
+            }
+        }
+        barrier();
+    }
+    if (baking) rtBakeStore();
+    if (lane==0 && found) {
+        Results(p.results).values[index]=best;
+        if (p.materials!=0ul) for (uint i=0;i<9;i++) FinalMaterials(p.materials).values[index][i]=bestMaterial[i];
+    }
+}
+
+void main() {
+    // Eight independent derivative quads share local scratch. Inactive quads
+    // still reach every barrier; global ray batches can span several iterations.
+    rt_quad=gl_LocalInvocationIndex/4u;
+    uint slot=gl_WorkGroupID.x*8u+rt_quad;
+    uint slots=gl_NumWorkGroups.x*8u;
+    uint count=p.compact_rays!=0ul?min(CompactRays(p.compact_rays).command.w,p.count):p.count;
+    if(slots==0u)return;
+    if (gl_GlobalInvocationID.x==0u && (p.candidate_reserved&RT_TRAVERSAL_COUNT)!=0u && (p.candidate_reserved&RT_TRAVERSAL_BAKE)==0u) {
+        BakeWordsEarly words=BakeWordsEarly(p.candidates+uint64_t(p.layer_reserved)*4ul);
+        atomicAdd(words.values[11],count);atomicAdd(words.values[12],p.count);atomicAdd(words.values[13],1u);
+        atomicAdd(words.values[14],p.compact_rays!=0ul?CompactRays(p.compact_rays).command.w:0xffffu);
+    }
+    for(uint base=0u;base<count;) {
+        uint item=base+slot;bool enabled=slot<slots && item>=base && item<count;
+        uint index=enabled?(p.compact_rays!=0ul?CompactRays(p.compact_rays).indices[item]:item):0u;
+        processRay(index,enabled && index<p.count);
+        memoryBarrierBuffer();barrier();
+        if(count-base<=slots)break;base+=slots;
+    }
+}

@@ -1,0 +1,71 @@
+diff --git a/xc3_model/Cargo.toml b/xc3_model/Cargo.toml
+index cf5faee..19019e2 100644
+--- a/xc3_model/Cargo.toml
++++ b/xc3_model/Cargo.toml
+@@ -14,7 +14,7 @@ glam = { workspace = true, features = ["bytemuck"] }
+ gltf = { version = "=1.4.1", features = ["extras", "KHR_texture_transform"], optional = true }
+ gltf-json = { version = "=1.4.1", optional = true }
+ binrw.workspace = true
+-image_dds = { workspace = true, default-features = true }
++image_dds = { workspace = true, default-features = false, features = ["ddsfile", "image", "strum"] }
+ rayon.workspace = true
+ tracing.workspace = true
+ ordered-float.workspace = true
+diff --git a/xc3_model/src/map/legacy.rs b/xc3_model/src/map/legacy.rs
+index 30a2bce..d4aa07d 100644
+--- a/xc3_model/src/map/legacy.rs
++++ b/xc3_model/src/map/legacy.rs
+@@ -415,7 +415,9 @@ fn load_prop_model_group_legacy_inner<S: GetProgramHash>(
+         techniques,
+     };
+ 
+-    let base_lods: BTreeSet<_> = lods.props.iter().map(|p| p.base_lod_index).collect();
++    // A prop indexes a LOD record, whose model index can differ from that
++    // record's index. Use the same indirection as add_prop_instances_legacy.
++    let base_models = base_model_indices_legacy(&lods.props, &lods.lods);
+ 
+     for (i, ((model, vertex_data_index), instances)) in map_models
+         .models
+@@ -425,7 +427,7 @@ fn load_prop_model_group_legacy_inner<S: GetProgramHash>(
+         .enumerate()
+     {
+         // Only keep the base LOD.
+-        if base_lods.contains(&(i as u32)) {
++        if base_models.contains(&i) {
+             let group = Model::from_model_legacy(model, instances, *vertex_data_index as usize);
+             models.models.push(group);
+         }
+@@ -434,6 +436,33 @@ fn load_prop_model_group_legacy_inner<S: GetProgramHash>(
+     models
+ }
+ 
++fn base_model_indices_legacy(props: &[PropLod], lods: &[PropModelLod]) -> BTreeSet<usize> {
++    props.iter().map(|prop| {
++        let lod = &lods[(prop.base_lod_index & 0x0fffffff) as usize];
++        (lod.model_index & 0x00ffffff) as usize
++    }).collect()
++}
++
++#[cfg(test)]
++mod base_model_tests {
++    use super::*;
++
++    #[test]
++    fn follows_lod_to_model_indirection_and_masks_flags() {
++        let props = vec![
++            PropLod { base_lod_index: 0xa0000000, lod_count: 1 },
++            PropLod { base_lod_index: 2, lod_count: 1 },
++            PropLod { base_lod_index: 0, lod_count: 1 },
++        ];
++        let lods = vec![
++            PropModelLod { unk1: [0.0; 8], model_index: 0xb0000004 },
++            PropModelLod { unk1: [0.0; 8], model_index: 7 },
++            PropModelLod { unk1: [0.0; 8], model_index: 1 },
++        ];
++        assert_eq!(base_model_indices_legacy(&props, &lods), BTreeSet::from([1, 4]));
++    }
++}
++
+ fn add_prop_instances_legacy(
+     model_instances: &mut [Vec<Mat4>],
+     prop_lods: &[PropLod],

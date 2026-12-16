@@ -1,0 +1,58 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "rt_hybrid_native.glsl"
+layout(local_size_x=64) in;
+bool ready(vec4 value) { return value.a==1 && !any(isnan(value.rgb)) && !any(isinf(value.rgb)); }
+void main() {
+    uint index=gl_GlobalInvocationID.x;ivec2 pixel;
+    if (!rtNativePixel(index,pixel) || index>=results.length() || receivers[index].position.w==0) return;
+    RtLighting light=results[index];
+    vec4 albedo=texelFetch(nativeAlbedo,pixel,0),specular=texelFetch(nativeSpecular,pixel,0);
+    // Full has no original lighting proxy. Only authored emission seeds
+    // this auxiliary target. Diagnostics must never inherit the old halo.
+    if (ptFull() || ptView()>=2) {
+        vec3 panel=rtNativeLinear(albedo.rgb)*clamp(albedo.a,0,1);
+        float gain=coverage.lighting.w;
+        float brightness=dot(light.visibility.rgb,p.projection.xyz);
+        // The Full meter already includes emission. Restore the authored
+        // colour peak response above neutral for saturated lamps without
+        // adding the same contribution twice or seeding non-emitting edges.
+        float peak=max(panel.r,max(panel.g,panel.b));
+        if (ptView()==0 && gain>1 && albedo.a>0.01 && peak>0.002)
+            brightness+=max(0,0.72*peak-dot(panel,p.projection.xyz))*(gain-1);
+        vec4 proxy=vec4(ptView()>=2?vec3(0):panel*gain,brightness);
+        if (ptView()==0 && coverage.sources.z>0) proxy=mix(proxy,texelFetch(nativeLighting,pixel,0),coverage.sources.z);
+        imageStore(outputLighting,pixel,max(proxy,vec4(0)));
+        return;
+    }
+    vec4 ambient=texelFetch(nativeAmbient,pixel,0);
+    vec2 uv=(vec2(pixel)+0.5)/vec2(p.tile.zw);
+    float weight=rtNativeDiffuseWeight(albedo.a,uv);
+    vec3 delta=vec3(0);
+    // The native bloom proxy uses incoming diffuse light without multiplying
+    // albedo, excludes environment reflection and is evaluated before fog.
+    // Keep the original emissive RGB auxiliary channels untouched.
+    if (ready(light.diffuseBounce) && ready(light.visibility)) delta+=((ptTuned()?coverage.lighting.y:1.0)*light.visibility.rgb+2*(light.localDirect.rgb-ambient.rgb))*weight*(ptTuned()?coverage.lighting.x:1.0);
+    if (ready(light.reflection)) delta+=2*(light.localDirect.a-ambient.a)*rtNativeSpecular(specular)*weight;
+    vec4 old=texelFetch(nativeLighting,pixel,0);
+    // A brightness below zero comes out of the game's bloom chain as a red glow.
+    // So does one that is not a number: the local light terms are not covered by ready(), and max() does not
+    // remove a NaN. Such a pixel keeps the game's own brightness.
+    // A pixel the game gives no bloom brightness at all (hair, foliage: their colour channels here are not an
+    // emissive colour) keeps none; adding the traced light there made the game's bloom glow red around them.
+    // Only material-confirmed emission can seed a new halo. Keep the old
+    // protection for non-emitting hair, grass and unlit auxiliary pixels.
+    vec3 panel=vec3(0);
+    if (p.projection.w>0 && albedo.a>0.01)
+        panel=rtNativeLinear(albedo.rgb)*clamp(albedo.a,0,1);
+    float intensity=max(panel.r,max(panel.g,panel.b));
+    if (!(old.a>0) && !(intensity>0.002)) return;
+    float brightness=old.a+dot(delta,p.projection.xyz);
+    if (intensity>0.002) {
+        float gain=ptTuned()?coverage.lighting.w:3.5;
+        brightness=max(brightness+(min(gain,1)-1)*old.a,old.a*min(gain,1)+0.72*max(gain-1,0)*intensity);
+    }
+    if (isnan(brightness) || isinf(brightness)) brightness=old.a;
+    if (isnan(brightness) || isinf(brightness)) brightness=0;
+    imageStore(outputLighting,pixel,vec4(old.rgb,max(brightness,0)));
+}

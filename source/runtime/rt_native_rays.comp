@@ -1,0 +1,63 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#define RT_NATIVE_RAYS
+#include "rt_hybrid_native.glsl"
+#include "rt_specular.glsl"
+#include "rt_replacement.glsl"
+layout(local_size_x=64) in;
+struct Ray { vec4 origin,direction,dx_origin,dx_direction,dy_origin,dy_direction;uvec4 identity; };
+layout(buffer_reference,std430,buffer_reference_align=16) writeonly buffer Rays { Ray values[]; };
+vec3 rotate(vec3 v) { return vec3(dot(p.worldRow0.xyz,v),dot(p.worldRow1.xyz,v),dot(p.worldRow2.xyz,v)); }
+uint hash(uint x) { x^=x>>16;x*=0x7feb352du;x^=x>>15;x*=0x846ca68bu;return x^(x>>16); }
+#include "rt_path_schedule.glsl"
+vec3 sampleDirection(uint effect,vec3 normal,vec3 outgoing,float gloss,bool halfVector,uint seed) {
+    float u=(float(hash(seed))+0.5)/4294967296.0,v=(float(hash(seed^0x3c6ef372u))+0.5)/4294967296.0;
+    if (effect==0u && ptFull()) return ptSampleGGX(normal,outgoing,ptSlope(gloss,halfVector),vec2(u,v));
+    if (effect==0u) return rtSpecularSample(normal,outgoing,gloss,halfVector,vec2(u,v));
+    float cosine=sqrt(u),sine=sqrt(max(0,1-cosine*cosine));
+    vec3 axis=normal;
+    vec3 tangent=normalize(cross(abs(axis.z)<0.999?vec3(0,0,1):vec3(0,1,0),axis));
+    return normalize(axis*cosine+(tangent*cos(6.28318530718*v)+cross(axis,tangent)*sin(6.28318530718*v))*sine);
+}
+vec3 helperPosition(ivec2 pixel,vec3 center,vec3 normal) {
+    vec3 direction=rtNativePosition(pixel,1);float denominator=dot(direction,normal);
+    return abs(denominator)>1e-20?direction*(dot(center,normal)/denominator):center;
+}
+void main() {
+    uint index=gl_GlobalInvocationID.x;ivec2 pixel;
+    if (!rtNativePixel(index,pixel)) return;
+    RtReceiver receiver=receivers[index];Ray ray;
+    ray.origin=ray.direction=ray.dx_origin=ray.dx_direction=ray.dy_origin=ray.dy_direction=vec4(0);
+    // Path mode: this one pass traces the reflection kind or the diffuse kind
+    // of each pixel; the emitter kind has its own pass (rt_native_emission.comp).
+    uint kinds=(p.effect>>8)&255u,effect=p.effect&255u;
+    if (kinds>1u) effect=rtPathKind(uint(pixel.y)*p.tile.z+uint(pixel.x),p.sampleIndex,kinds,(p.effect&0x10000u)!=0u?p.tile.z:0u,effect);
+    ray.identity=uvec4(index,effect,p.sampleIndex,0);
+    if (receiver.position.w==0 || effect>1u) { Rays(p.rays).values[index]=ray;return; }
+    // A stable sample sequence indexed by the output pixel, not frame number.
+    // Sampling count is supplied by the host; it does not change geometry quality.
+    uint seed=hash(uint(pixel.y)*p.tile.z+uint(pixel.x))^hash(p.sampleIndex+1);
+    bool halfVector=receiver.normal.w!=0;
+    vec3 normal=receiver.normal.xyz,direction=sampleDirection(effect,normal,receiver.view.xyz,receiver.specular.w,halfVector,seed);
+    // Full reflection weights use ptG1(max(N.L,0),slope). A sample below
+    // the surface returns before accumulation in rt_native_bounce.comp.
+    if (effect==0u && ptFull() && dot(normal,direction)<=0) { Rays(p.rays).values[index]=ray;return; }
+    // Bias is shared with the sun/occlusion path and remains in world units.
+    vec3 offset=normal*0.04;
+    float reach=effect==0u && ptTuned() && coverage.surface.w>0?coverage.surface.w:3.402823466e38;
+    ray.origin=vec4(receiver.position.xyz+offset,reach);ray.direction=vec4(direction,0.001);
+    float depth=rtNativeDistance(texelFetch(packedDepth,pixel,0));vec3 center=rtNativePosition(pixel,depth),viewNormal=rtNativeNormal(pixel);
+    vec3 dx=rotate(helperPosition(pixel+ivec2(1,0),center,viewNormal));
+    vec3 dy=rotate(helperPosition(pixel+ivec2(0,1),center,viewNormal));
+    ray.dx_origin=vec4(dx+offset,0);ray.dy_origin=vec4(dy+offset,0);
+    // dx_direction.w 1: a wide lobe (the diffuse kind, or a specular exponent below 64: half the lobe's weight
+    // lies beyond 8 degrees of its axis). Such a ray reads the outline cells of an opacity micromap by their
+    // majority (rt_ray_queue.comp); a narrower lobe, which can show a leaf's outline in a reflection, reads them exactly.
+    // Diffuse sampling is independent of the view direction. Its helpers
+    // share this seed and normal, with only their origins offset.
+    ray.dx_direction=vec4(effect==1u?direction:sampleDirection(effect,normal,normalize(-dx),receiver.specular.w,halfVector,seed),(p.effect&0x20000u)!=0u || effect==1u || receiver.specular.w<64.0?1.0:0.0);
+    ray.dy_direction=vec4(effect==1u?direction:sampleDirection(effect,normal,normalize(-dy),receiver.specular.w,halfVector,seed),0);
+    Rays(p.rays).values[index]=ray;
+}

@@ -1,0 +1,388 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#define RT_NATIVE_RAYS
+#include "rt_hybrid_native.glsl"
+// Path-traced lighting, temporal accumulation. Each pixel's new one-sample
+// radiance is blended with the radiance its surface point had last frame.
+// The history is one record a screen pixel: the three radiance terms as half
+// floats, the number of frames accumulated, a frame tag and the view distance
+// of the surface, which rejects a history that belonged to another surface.
+// Reprojection uses the receiver's world position and last frame's camera, so
+// a moving object reads the history of the place it now covers; the distance
+// test then discards it.
+layout(local_size_x=64) in;
+struct Record { uint a,b,c,d,e,distance,f,g; };
+layout(buffer_reference,std430,buffer_reference_align=8) buffer History { Record values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Header {
+    uint64_t current,previous;
+    vec4 row0,row1,row2;   // last frame's view-to-world rows
+    vec4 projection;       // last frame's inverse projection XY and jitter in pixels
+    uvec4 state;           // previous history valid, this tag, last tag, frame limit | kinds << 8 | flags
+    uint farStart;         // low 16: metres, high 16: extra pairs of frames
+    uint taps[96];  // signed dx, dy in low bytes, squared radius above
+};
+uint hash(uint x) { x^=x>>16;x*=0x7feb352du;x^=x>>15;x*=0x846ca68bu;return x^(x>>16); }
+#include "rt_path_schedule.glsl"
+// Word e: emissive.z half float, 6 bits of frame count, 3 bits saying which
+// of the three terms the record holds, 7 bits of frame tag.
+void unpack(Record r,out vec3 term[3],out uint count,out uint held,out uint tag) {
+    vec2 a=unpackHalf2x16(r.a),b=unpackHalf2x16(r.b),c=unpackHalf2x16(r.c),d=unpackHalf2x16(r.d);
+    term[0]=vec3(a,b.x);term[1]=vec3(b.y,c);term[2]=vec3(d,unpackHalf2x16(r.e&0xffffu).x);
+    count=(r.e>>16)&63u;held=(r.e>>22)&7u;tag=r.e>>25;
+}
+vec3 bounded(vec3 v) { return clamp(v,vec3(0),vec3(60000)); }
+bool finite(vec4 v) { return v.a==1 && !any(isnan(v.rgb)) && !any(isinf(v.rgb)); }
+// Project once per receiver in each pass. Keep history on a fixed grid even
+// under DLSS jitter: rtNativePosition removed THIS frame's viewport offset.
+vec3 previousPixel(Header header,vec3 position) {
+    vec3 world=position-vec3(header.row0.w,header.row1.w,header.row2.w);
+    vec3 view=header.row0.xyz*world.x+header.row1.xyz*world.y+header.row2.xyz*world.z;
+    float before=-view.z;
+    if (!(before>0.01)) return vec3(-1);
+    vec2 ndc=view.xy/(header.projection.xy*before);ndc.y=-ndc.y;
+    vec2 historyPixel=(ndc*0.5+0.5)*vec2(p.tile.zw)+p.projection.zw;
+    // History lives on a fixed grid. Reapply the current viewport offset:
+    // using the previous jitter here makes static highlights drift.
+    return vec3(historyPixel,before);
+}
+bool inFrame(ivec2 pixel) {
+    // Negative coordinates wrap above the viewport in the unsigned comparison.
+    return all(lessThan(uvec2(pixel),p.tile.zw));
+}
+bool matchesHistory(float stored,float before,bool moving,bool skin) {
+    if (skin) return before>0.01 && abs(stored-before)<0.002*before+0.0035;
+    return before>0.01 && abs(stored-before)<(moving?0.005*before+0.02:0.02*before+0.05);
+}
+// Test two half floats before unpacking. Adding one to a masked 5-bit
+// exponent reaches the sign bit exactly for Inf or NaN, with no carry
+// into the adjacent half. This checks the same six incident components
+// even if the filter only needs one term.
+uint halfExponents(uint v) { return (v&0x7c007c00u)+0x04000400u; }
+bool validIncident(Record r) {
+    uint ends=(r.b&0xffff0000u)|(r.e&0xffffu);
+    return ((halfExponents(ends)|halfExponents(r.c)|halfExponents(r.d))&0x80008000u)==0u;
+}
+vec3 bounceTerm(Record r) { return vec3(unpackHalf2x16(r.b).y,unpackHalf2x16(r.c)); }
+vec3 emitterTerm(Record r) { return vec3(unpackHalf2x16(r.d),unpackHalf2x16(r.e&0xffffu).x); }
+// Spatial filter (effect 2), run after a tile's accumulation: the diffuse
+// terms of nearby pixels of the same surface are averaged as incident light
+// (radiance over albedo), so texture detail stays sharp. A neighbour whose
+// record of this frame is not written yet (another tile, or the other
+// half-rate list) can borrow the centre's motion over this small neighbourhood.
+// A pixel's record: the two diffuse terms it holds (bits 1 and 2 of held).
+bool neighbour(Header header,ivec2 q,ivec2 shift,float deltaZ,out Record r,out uint held,out float distance,out uint count) {
+    if (!inFrame(q)) return false;
+    uint at=uint(q.y)*p.tile.z+uint(q.x);
+    r=History(header.current).values[at];
+    // A tagged empty record means reprojection already rejected this surface.
+    // Falling back at that same screen coordinate would restore the old occluder
+    // and even use its depth as the centre of the filter on moving clothes.
+    if (r.e>>25!=header.state.y) {
+        ivec2 from=q+shift;
+        if (header.state.x==0u || !inFrame(from)) return false;
+        r=History(header.previous).values[uint(from.y)*p.tile.z+uint(from.x)];
+        distance=rtNativeDistance(texelFetch(packedDepth,q,0));
+        if (r.e>>25!=header.state.z || !(distance>0.01) ||
+            !matchesHistory(uintBitsToFloat(r.distance),distance+deltaZ,true,false)) return false;
+    } else distance=uintBitsToFloat(r.distance);
+    count=(r.e>>16)&63u;held=(r.e>>22)&7u;
+    if (count==0u || (held&(ptFull()?7u:6u))==0u) return false;
+    return validIncident(r) && !isnan(distance) && !isinf(distance);
+}
+// Only the sum, total weight and brightest sample are needed after the gather.
+// Keep the first maximum on ties, just as in the original ordered scan.
+struct DiffuseSum { vec3 sum; float total; vec3 peak; float brightness, weight; };
+void addTap(inout DiffuseSum a,vec3 v,float w) {
+    float l=dot(v,vec3(0.299,0.587,0.114));
+    if (l>a.brightness) { a.brightness=l;a.peak=v;a.weight=w; }
+    a.sum+=v*w;a.total+=w;
+}
+void addReflection(inout DiffuseSum a,Record r,float w) {
+    vec3 spec=vec3(unpackHalf2x16(r.a),unpackHalf2x16(r.b).x);
+    if (!any(isnan(spec)) && !any(isinf(spec))) addTap(a,spec,w);
+}
+vec3 filteredTerm(DiffuseSum a) {
+    // A single bright sample can light an entire patch of grass after disocclusion.
+    // Keep V330's limit of four times the other samples' weighted mean plus 0.02.
+    float rest=a.total-a.weight;
+    if (rest>0) {
+        float cap=4*dot((a.sum-a.peak*a.weight)/rest,vec3(0.299,0.587,0.114))+0.02;
+        if (a.brightness>cap) a.sum-=a.peak*a.weight*(1-cap/a.brightness);
+    }
+    return a.sum/a.total;
+}
+void filterDiffuse(Header header,uint index,ivec2 pixel,uint kinds,vec3 albedo,vec3 position) {
+    uint need=kinds>2u || ((ptFull() || ptView()>=2) && kinds==0u)?6u:2u;
+    Record centre;float z;uint n=0u,h0=0u;
+    // The centre has already been accumulated, so it can never borrow a stale record.
+    bool own=neighbour(header,pixel,ivec2(p.tile.zw),0,centre,h0,z,n);
+    // A pixel without a record (just come into view, or not traced yet at
+    // half rate) takes the light of its neighbours instead of the game's own
+    // ambient term, which is brighter and would flash while the camera moves.
+    if (!own) {
+        n=h0=0u;
+        z=rtNativeDistance(texelFetch(packedDepth,pixel,0));
+        if (!(z>0.01)) return;
+    }
+    ivec2 shift=ivec2(p.tile.zw);float deltaZ=0;
+    if (header.state.x!=0u) {
+        vec3 prior=previousPixel(header,position);
+        if (prior.z>0.01 && inFrame(ivec2(floor(prior.xy)))) {
+            shift=ivec2(floor(prior.xy))-pixel;
+            deltaZ=prior.z-z;
+        }
+    }
+    vec3 normal=rtNativeNormal(pixel);
+    DiffuseSum bounce=DiffuseSum(vec3(0),0,vec3(0),-1,0),emitter=bounce,reflection=bounce;
+    // Reuse the diffuse gather only for glossy lobes. A sharp surface must
+    // keep high-frequency reflected detail. Reject changes of gloss and
+    // specular tint even when depth and normal agree.
+    vec4 surface=vec4(0);
+    float width=0;
+    if (ptFull() && (header.state.w&0x40000u)==0u) {
+        surface=texelFetch(nativeSpecular,pixel,0);
+        float g=receivers[index].specular.w*(receivers[index].normal.w!=0?1:4);
+        width=smoothstep(0.035,0.23,sqrt(2/(2+g)));
+    }
+    if (own && n>0u) {
+        float w=float(min(n,24u));
+        if (width>0 && (h0&1u)!=0u) addReflection(reflection,centre,w);
+        if ((h0&2u)!=0u) addTap(bounce,bounceTerm(centre),w);
+        if ((h0&4u)!=0u && need==6u) addTap(emitter,emitterTerm(centre),w);
+    }
+    // At quarter rate, only one in eight newly exposed pixels can supply
+    // a diffuse path. Gather two extra rings until the first cycles build
+    // up. Odd radii and staggered taps visit both checkerboard parities.
+    bool compact=ptTuned() && coverage.effects.z==1;
+    uint diffuseAge=(h0&6u)!=0u?n:0u;
+    float age=float(diffuseAge)/float(max(1u,min(12u,header.state.w&255u)));
+    float expand=ptFull() && !compact && (header.state.w&0x20000u)!=0u?1-smoothstep(0.16,1.0,age):0;
+    uint ageCap=expand>0?clamp(diffuseAge,4u,24u):24u;
+    float spatialScale=1.0/(18.0+90.0*expand),depthScale=1.0/(0.01*z+0.02);
+    bool stagger=(header.state.w&0x20000u)!=0u && !own;
+    for (int i=compact?24:0;i<(expand>0?72:28);i++) {
+        // Keep both checkerboard parities on newly exposed held pixels.
+        uint tap=header.taps[(i<24 && stagger)?72+i:i];
+        ivec2 offset=ivec2(bitfieldExtract(int(tap),0,8),bitfieldExtract(int(tap),8,8));
+        ivec2 q=pixel+offset;Record record;float zq;uint nq,hq;
+        if (!neighbour(header,q,shift,deltaZ,record,hq,zq,nq)) continue;
+        // One exponential for the product of the spatial and depth kernels.
+        // Even 24 full-weight frames at exp(-13) cannot reach the 1e-4 cutoff.
+        float falloff=float(tap>>16)*spatialScale+abs(zq-z)*depthScale;
+        if (falloff>13.0) continue;
+        float cosine=max(dot(rtNativeNormal(q),normal),0);
+        float c2=cosine*cosine,c4=c2*c2,c8=c4*c4,c16=c8*c8;
+        float w=exp(-falloff);
+        if (i>=28) w*=expand;
+        w*=(c16*c8)*float(min(nq,ageCap));
+        if (!(w>=1e-4) || isinf(w)) continue;
+        if (width>0 && (hq&1u)!=0u && max(abs(offset.x),abs(offset.y))<=2) {
+            vec4 d=texelFetch(nativeSpecular,q,0)-surface;
+            float c32=c16*c16;
+            float sw=w*width*exp(-48*dot(d,d))*(c32*c32);
+            if (sw>1e-4) addReflection(reflection,record,sw);
+        }
+        if ((hq&2u)!=0u) addTap(bounce,bounceTerm(record),w);
+        if ((hq&4u)!=0u && need==6u) addTap(emitter,emitterTerm(record),w);
+    }
+    if (reflection.total>0) results[index].reflection=vec4(filteredTerm(reflection),1);
+    if (!ptFull() && (!(bounce.total>0) || (need==6u && !(emitter.total>0)))) return;
+    if (!(bounce.total>0 || emitter.total>0)) return;
+    vec3 spill=need==6u && emitter.total>0?filteredTerm(emitter):vec3(0);
+    vec3 incident=(bounce.total>0?filteredTerm(bounce):vec3(0))+spill;
+    if (any(isnan(incident)) || any(isinf(incident))) return;
+    // The history holds incident light (see main): the filter averages it as it is and the pixel's own
+    // surface colour is applied once, here.
+    if (ptTuned()) results[index].emissive=vec4(spill*albedo,0);
+    results[index].diffuseBounce=vec4(incident*albedo,1);
+    results[index].visibility=vec4(incident,1);
+}
+void main() {
+    uint index=gl_GlobalInvocationID.x;ivec2 pixel;
+    if (!rtNativePixel(index,pixel) || index>=results.length()) return;
+    Header header=Header(p.rays);
+    uint linear=uint(pixel.y)*p.tile.z+uint(pixel.x);
+    RtReceiver receiver=receivers[index];
+    bool heldOnly=p.effect==1u;
+    if (receiver.position.w==0) {
+        // Only accumulation writes history. The filter reads across workgroups.
+        if (p.effect<2u) History(header.current).values[linear]=Record(0,0,0,0,header.state.y<<25,0,0,0);
+        if (heldOnly) {
+            // Preserve the former bounce initializer even for skipped receivers.
+            vec4 diffuse=vec4(0,0,0,1);
+            vec4 reflection=vec4(0,0,0,(header.state.w&0x40000u)==0u?1:0);
+            results[index]=RtLighting(reflection,diffuse,vec4(0),diffuse,vec4(0));
+        }
+        return;
+    }
+    uint kinds=(header.state.w>>8)&255u,limit=header.state.w&255u;
+    if (p.effect>=4u) {
+        // Diagnostic (XCX_RT_PATH_DEBUG=1): red = frames of history, green and
+        // blue = the diffuse terms the record holds.
+        Record r=History(header.current).values[linear];
+        float n=float((r.e>>16)&63u)/float(max(limit,1u));uint h=(r.e>>22)&7u;
+        results[index].diffuseBounce=vec4(vec3(1.0-n,n,(h&6u)==6u?0.0:1.0)*0.5,1);
+        results[index].reflection=vec4(0,0,0,1);results[index].localDirect=vec4(0);
+        return;
+    }
+    if (p.effect>=2u) { if (kinds>1u || ptTuned()) filterDiffuse(header,index,pixel,kinds,receiver.diffuse.rgb,receiver.position.xyz);return; }
+    // The held list has no fresh samples. Its scratch slots still belong to
+    // the previous tile, so supply zero locally and publish every field below.
+    RtLighting light;
+    if (heldOnly) light=RtLighting(vec4(0),vec4(0),vec4(0),vec4(0),vec4(0));
+    else light=results[index];
+    // Bit 16: the point and spot lights were sampled one a pixel (rt_native_direct.comp).
+    bool localSampled=(header.state.w&0x10000u)!=0u;
+    // Bit 17: half rate. A pixel is traced every second frame; on the other
+    // frames it comes here from the second pixel list with effect 1 and only
+    // carries its history forward.
+    bool halfRate=(header.state.w&0x20000u)!=0u;
+    // What this frame sampled. With one path kind a pixel the diffuse result
+    // holds either the bounce or the emitter term, whichever was traced.
+    uint firstKind=(header.state.w>>18)&1u;
+    bool sampled[3];vec3 fresh[3];
+    if (kinds>1u) {
+        uint kind=heldOnly?3u:rtPathKind(linear,p.sampleIndex,kinds,halfRate?p.tile.z:0u,firstKind);
+        sampled[0]=kind==0u && finite(light.reflection);
+        // The diffuse terms are kept as incident light, before the surface colour (rt_native_bounce.comp and
+        // rt_native_emission.comp leave it in visibility). A history of light already multiplied by the colour
+        // cannot be divided by today's colour: under a swaying leaf or a moving edge the texel changes, and a
+        // dark channel then multiplied light from a brighter texel by up to fifty, which the game's bloom spread
+        // as a red or green glow. The reference denoisers accumulate demodulated light for the same reason.
+        sampled[1]=kind==1u && finite(light.diffuseBounce) && finite(light.visibility);
+        sampled[2]=kind==2u && finite(light.diffuseBounce) && finite(light.visibility);
+        fresh[0]=bounded(light.reflection.rgb);fresh[1]=fresh[2]=bounded(light.visibility.rgb);
+    } else {
+        sampled[0]=finite(light.reflection);sampled[1]=finite(light.diffuseBounce);sampled[2]=false;
+        fresh[0]=bounded(light.reflection.rgb);if (ptTuned()) sampled[1]=sampled[1] && finite(light.visibility);
+        fresh[1]=bounded(ptTuned()?light.visibility.rgb:light.diffuseBounce.rgb);fresh[2]=vec3(0);
+        if ((ptFull() || ptView()>=2) && sampled[1]) {
+            fresh[2]=bounded(light.emissive.rgb);
+            fresh[1]=bounded(max(light.visibility.rgb-light.emissive.rgb,vec3(0)));
+            sampled[2]=true;
+        }
+    }
+    float distance=rtNativeDistance(texelFetch(packedDepth,pixel,0));
+    vec3 old[3]=vec3[3](vec3(0),vec3(0),vec3(0));uint count=0,held=0;vec4 oldLocal=vec4(0);
+    // Camera reprojection cannot follow a turning head. Reject history
+    // across the jaw and collar even when the camera itself is stationary.
+    bool skin=ptFull() && rtWrapped(pixel);
+    if (skin) limit=min(limit,8u);
+    if (header.state.x!=0u) {
+        vec3 prior=previousPixel(header,receiver.position.xyz);
+        if (prior.z>0.01) {
+            vec2 historyPixel=prior.xy;
+            ivec2 from=ivec2(floor(historyPixel));
+            if (inFrame(from)) {
+                // Nearest alone repeatedly copies one noisy sample into its neighbours
+                // on pans and zooms. Interpolate only incident diffuse light, and only
+                // for real subpixel motion. Keep exact grid hits as a single read.
+                vec2 residual=historyPixel-(vec2(from)+0.5);
+                bool fractional=max(abs(residual.x),abs(residual.y))>0.015625;
+                bool moving=fractional || any(notEqual(from,pixel)) || abs(prior.z-distance)>0.001*distance;
+                bool blend=fractional && ptTuned();
+                if (!blend) {
+                    // One unit-weight tap. Skip the corner loop and normalization
+                    // on a static camera, including the untraced checkerboard.
+                    Record r=History(header.previous).values[uint(from.y)*p.tile.z+uint(from.x)];
+                    uint oldCount=(r.e>>16)&63u;
+                    if (r.e>>25==header.state.z && oldCount>0u && matchesHistory(uintBitsToFloat(r.distance),prior.z,moving,skin)) {
+                        uint tag;
+                        unpack(r,old,count,held,tag);
+                        count=min(count,min(limit,63u)-1u);
+                        oldLocal=vec4(unpackHalf2x16(r.f),unpackHalf2x16(r.g));
+                    }
+                } else {
+                    vec2 fraction=abs(residual);
+                    ivec2 direction=ivec2(sign(residual));
+                    float support=0,best=0;vec2 available=vec2(0);
+                    for (int j=0;j<4;j++) {
+                        ivec2 corner=ivec2(j&1,j>>1),q=from+direction*corner;
+                        vec2 c=mix(1.0-fraction,fraction,vec2(corner));
+                        float w=c.x*c.y;
+                        if (w<=0 || !inFrame(q)) continue;
+                        Record r=History(header.previous).values[uint(q.y)*p.tile.z+uint(q.x)];
+                        uint oldCount,oldHeld,tag;vec3 terms[3];
+                        unpack(r,terms,oldCount,oldHeld,tag);
+                        if (tag!=header.state.z || oldCount==0u || !matchesHistory(uintBitsToFloat(r.distance),prior.z,moving,skin)) continue;
+                        support+=w;
+                        // These terms include material response. Keep the closest valid
+                        // tap so repeated reprojection never blurs the base texture.
+                        if (w>best) {
+                            best=w;count=min(oldCount,min(limit,63u)-1u);
+                            held=oldHeld&1u;old[0]=terms[0];
+                            oldLocal=vec4(unpackHalf2x16(r.f),unpackHalf2x16(r.g));
+                        }
+                        // A rotating path may hold only one term. Treat a missing
+                        // contribution as absent rather than averaging it as black.
+                        if ((oldHeld&2u)!=0u) { old[1]+=w*terms[1];available.x+=w; }
+                        if ((oldHeld&4u)!=0u) { old[2]+=w*terms[2];available.y+=w; }
+                    }
+                    if (support>=0.25) {
+                        if (available.x>=0.25) { old[1]/=available.x;held|=2u; }
+                        if (available.y>=0.25) { old[2]/=available.y;held|=4u; }
+                    } else {
+                        count=0u;held=0u;oldLocal=vec4(0);
+                    }
+                }
+            }
+        }
+    }
+    if (firstKind!=0u) { old[0]=vec3(0);held&=6u;sampled[0]=false; }
+    if (kinds==2u) { old[2]=vec3(0);held&=3u; }
+    if (heldOnly && count==0u) {
+        // The spatial pass can still gather current neighbours at the new depth.
+        // Keep the frame tag so a rejected history cannot come back as a neighbour.
+        History(header.current).values[linear]=Record(0,0,0,0,header.state.y<<25,0,0,0);
+        results[index]=light;
+        return;
+    }
+    // A term sampled every period-th frame has about count/period samples.
+    // Match the tracing cadence in rt_hybrid_compact, including the skipped
+    // cycles of distant pixels. History age counts held frames as well.
+    uint far=header.farStart&65535u,farStride=4u+2u*(header.farStart>>16);
+    uint stride=halfRate?(far!=0u && distance>float(far)?farStride:2u):1u;
+    uint period=(kinds>1u?kinds-firstKind:1u)*stride;
+    float weight=1.0/float(count/period+1u);
+    vec3 term[3];
+    for (uint i=0u;i<3u;i++) {
+        bool had=(held&(1u<<i))!=0u;
+        // A reflection moves over its surface with the camera, so its history
+        // is trusted for fewer frames.
+        float w=i==0u?max(weight,0.125):weight;
+        term[i]=sampled[i]?(had?mix(old[i],fresh[i],w):fresh[i]):(had?old[i]:vec3(0));
+        if (sampled[i]) held|=1u<<i;
+    }
+    // Words f and g: the local lights' diffuse colour and highlight, averaged
+    // over at most sixteen frames so that a light that changes is followed.
+    vec4 local=light.localDirect;
+    if (localSampled) {
+        if (heldOnly || any(isnan(local)) || any(isinf(local))) local=oldLocal;
+        local=clamp(local,vec4(0),vec4(60000));
+        if (count>0u && !heldOnly) local=mix(oldLocal,local,max(1.0/float(count/stride+1u),0.0625));
+    }
+    if (localSampled || heldOnly) results[index].localDirect=local;
+    count=min(count+1u,63u);
+    Record next;next.f=packHalf2x16(local.xy);next.g=packHalf2x16(local.zw);
+    next.a=packHalf2x16(term[0].xy);next.b=packHalf2x16(vec2(term[0].z,term[1].x));next.c=packHalf2x16(term[1].yz);
+    next.d=packHalf2x16(term[2].xy);next.e=(packHalf2x16(vec2(term[2].z,0))&0xffffu)|(count<<16)|(held<<22)|(header.state.y<<25);
+    next.distance=floatBitsToUint(distance);
+    History(header.current).values[linear]=next;
+    if (kinds>1u || ptTuned()) {
+        // A term the history does not hold yet leaves its part of the native
+        // lighting in place for the frame or two until it is sampled.
+        bool diffuseHeld=ptFull()?(held&6u)!=0u:(held&2u)!=0u && (kinds<3u || (held&4u)!=0u);
+        results[index].reflection=vec4(term[0],(held&1u)!=0u?1:0);
+        vec3 incident=term[1]+term[2];
+        if (ptTuned()) results[index].emissive=vec4(term[2]*receiver.diffuse.rgb,0);
+        else if (heldOnly) results[index].emissive=vec4(0);
+        results[index].diffuseBounce=vec4(incident*receiver.diffuse.rgb,diffuseHeld?1:0);
+        // Incident radiance for the bloom proxy.
+        results[index].visibility=vec4(incident,diffuseHeld?1:0);
+    } else {
+        if (sampled[0]) results[index].reflection.rgb=term[0];
+        if (sampled[1]) results[index].diffuseBounce.rgb=term[1];
+    }
+}

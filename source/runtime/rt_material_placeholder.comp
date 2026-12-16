@@ -1,0 +1,4 @@
+#version 460
+// Reserved execution-set slot; never selected by a published material job.
+layout(local_size_x=1) in;
+void main() {}

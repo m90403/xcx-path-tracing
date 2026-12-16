@@ -1,0 +1,427 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_ray_query : require
+#include "rt_hybrid_types.glsl"
+#include "rt_specular.glsl"
+#include "rt_replacement.glsl"
+#include "rt_sampling.glsl"
+#include "rt_material_geometry.glsl"
+#include "rt_material_layers.glsl"
+#include "rt_material_transmission.glsl"
+#include "rt_sky_map.glsl"
+layout(local_size_x=64) in;
+struct Ray { vec4 origin,direction,dx_origin,dx_direction,dy_origin,dy_direction;uvec4 identity; };
+struct Hit { vec4 barycentrics[4];uvec4 identity; };
+struct Result { Hit hit;vec4 position,normal;uvec4 state; };
+struct Material { uvec4 target[8];uvec4 flags; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Receivers { RtReceiver values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Rays { Ray values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Hits { Result values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Materials { Material values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) buffer Results { RtLighting values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Lights { RtLight values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer LightHeader { uint64_t geometry,count; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer LayerHeader { uint64_t address;uint capacity,reserved; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Geometries { Geometry values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) writeonly buffer ShadowRays { Ray values[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) buffer Visibility { float values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Sky { vec4 values[]; };
+layout(binding=0) uniform accelerationStructureEXT scene;
+layout(binding=1) uniform sampler2D environment;
+layout(push_constant) uniform Parameters {
+    uint64_t receivers,rays,hits,materials,results,lights;
+    vec4 worldRow0,worldRow1,worldRow2,material;
+    uint count,samples,effect,light_count;
+    uint64_t work;uint work_scale,work_reserved;
+    uint64_t sky;
+} p;
+vec3 rotate(vec3 v) { return vec3(dot(p.worldRow0.xyz,v),dot(p.worldRow1.xyz,v),dot(p.worldRow2.xyz,v)); }
+vec3 inverseRotate(vec3 v) { return p.worldRow0.xyz*v.x+p.worldRow1.xyz*v.y+p.worldRow2.xyz*v.z; }
+bool finite3(vec3 v) { return !any(isnan(v)) && !any(isinf(v)); }
+// The light a ray that leaves the scene brings back: the captured sky in its world direction. Where that
+// direction has not been seen lately, the coarser levels of the map answer, last the mean of the visible sky; before
+// the first capture only, the game's environment texture as before.
+float skyWeight(vec4 texel,float clock) { return texel.w==0?0.0:clamp((RT_SKY_FRESH+RT_SKY_FADE-(clock-texel.w))/RT_SKY_FADE,0,1); }
+vec3 skyRadiance(vec3 direction,vec3 viewDirection) {
+    Sky sky=Sky(p.sky);float clock=sky.values[RT_SKY_CLOCK].x;
+    vec4 whole=sky.values[RT_SKY_WHOLE];
+    uint controls=uint(p.material.w);
+    bool full=(controls&(1u<<19))!=0u;
+    uint mode=(controls>>20)&3u;
+    if (full && mode!=1u) {
+        // A ground-facing camera (or a transition indoors) can leave the
+        // entire map stale. Use the current environment illuminant only on
+        // escaping upper-hemisphere rays. No second directional surface light.
+        vec3 boundary=vec3(0);
+        if (mode==0u && p.light_count>=2u && direction.y>0) {
+            vec3 skyColour=Lights(p.lights).values[1].radiance.rgb;
+            if (finite3(skyColour)) boundary=max(skyColour,vec3(0));
+        }
+        if (whole.w==0 || !finite3(whole.rgb)) return boundary;
+        whole.rgb=mix(boundary,whole.rgb,skyWeight(whole,clock));
+    }
+    if (whole.w==0) return full?vec3(0):textureLod(environment,-viewDirection.xy*0.5+0.5,0).rgb;
+    vec2 o=rtSkyOctahedral(direction);
+    uvec2 c=min(uvec2(o*float(RT_SKY_COARSE)),uvec2(RT_SKY_COARSE-1u));
+    vec4 coarse=sky.values[RT_SKY_COARSE_BASE+c.y*RT_SKY_COARSE+c.x];
+    vec3 fallback=mix(whole.rgb,coarse.rgb,skyWeight(coarse,clock));
+    // Four nearest texels; one that is stale gives its share to the fallback.
+    vec2 t=o*float(RT_SKY_SIDE)-0.5;ivec2 base=ivec2(floor(t));vec2 f=t-vec2(base);vec3 sum=vec3(0);
+    for (int i=0;i<4;i++) {
+        ivec2 q=clamp(base+ivec2(i&1,i>>1),ivec2(0),ivec2(RT_SKY_SIDE-1u));
+        vec4 texel=sky.values[uint(q.y)*RT_SKY_SIDE+uint(q.x)];
+        float share=((i&1)!=0?f.x:1-f.x)*((i>>1)!=0?f.y:1-f.y);
+        sum+=share*mix(fallback,texel.rgb,skyWeight(texel,clock));
+    }
+    return finite3(sum)?sum:fallback;
+}
+uint64_t visibilityAddress() { return p.results+uint64_t(p.count)*80ul; }
+vec3 planePoint(vec3 origin,vec3 direction,vec3 point,vec3 normal) {
+    float denominator=dot(direction,normal);
+    if (abs(denominator)<1e-20) return point;
+    vec3 value=origin+direction*(dot(point-origin,normal)/denominator);
+    return finite3(value)?value:point;
+}
+// Hit lighting with many lights (material.w bit 32, set by the host above four): lights 0 and 1 keep their own
+// shadow pass; of the others a hit takes one of those whose range reaches it, weighted by their number. The
+// choice depends on the pixel and the frame's sample only, so the shadow ray and the shading agree on it.
+uint lightHash(uint x) { x^=x>>16;x*=0x7feb352du;x^=x>>15;x*=0x846ca68bu;return x^(x>>16); }
+bool lightReaches(RtLight light,vec3 point) {
+    if (light.position.w==0) return true;
+    vec3 delta=light.position.xyz-point;float distance=length(delta);if (!(distance>0)) return false;
+    vec3 incoming=delta/distance;
+    if (light.position.w==2) return dot(-incoming,light.direction.xyz)>light.cone.y;
+    if (light.position.w==3 || light.position.w==4) {
+        float falloff=clamp(1-distance*light.cone.x,0,1);
+        if (light.position.w==4) falloff*=clamp(dot(incoming,light.direction.xyz)-light.cone.z,0,1)*light.cone.w;
+        return falloff>0;
+    }
+    return true;
+}
+uint chosenLight(vec3 point,uvec4 identity,out uint reaching) {
+    reaching=0;
+    for (uint i=2;i<p.light_count;i++) if (lightReaches(Lights(p.lights).values[i],point)) reaching++;
+    if (reaching==0) return 0xffffffffu;
+    uint wanted=lightHash((identity.x*0x9e3779b9u)^(identity.z*0x85ebca6bu)^0x7f4a7c15u)%reaching;
+    for (uint i=2;i<p.light_count;i++) if (lightReaches(Lights(p.lights).values[i],point)) { if (wanted==0) return i;wanted--; }
+    return 0xffffffffu;
+}
+vec3 hitNormal(vec2 xy,vec3 geometric) {
+    vec3 normal=normalize(rotate(vec3(xy,sqrt(abs(1-dot(xy,xy))))));
+    return dot(normal,geometric)<0?-normal:normal;
+}
+uint hitLightingClass(uvec4 identity) {
+    if ((uint(p.material.w)&4u)==0u) return 1u;
+    LightHeader header=LightHeader(p.lights-16ul);
+    return identity.x<header.count?
+        (Geometries(header.geometry).values[identity.x].reserved>>(identity.z!=0u?0u:8u))&255u:0u;
+}
+// Full's ptBRDF is zero for a light below the shading normal. Use the
+// resolved normal, oriented exactly as in the bounce. Directional wrap on
+// special surfaces and transparent-layer validity still need visibility.
+bool hitNeedsShadow(Result hit,vec3 incident,RtLight light,vec3 incoming) {
+    uint controls=uint(p.material.w);
+    if ((controls&((1u<<19)|8u))!=(1u<<19) || hit.state.z>=p.count) return true;
+    uint slot=hit.state.z*((controls&16u)!=0u?1u:4u);
+    vec2 xy=uintBitsToFloat(Materials(p.materials).values[slot].target[2].xy);
+    vec3 geometric=hit.normal.xyz;
+    if (dot(geometric,incident)>0) geometric=-geometric;
+    if (!(dot(hitNormal(xy,geometric),incoming)<=0)) return true;
+    return light.position.w==0 && (hitLightingClass(hit.hit.identity)&4u)!=0u;
+}
+void lightRay(RtLight light,vec3 point,vec3 normal,out vec4 origin,out vec4 direction) {
+    bool directional=light.position.w==0;
+    vec3 delta=directional?-light.direction.xyz:light.position.xyz-point;
+    float distance=length(delta);
+    vec3 toward=distance>0?delta/distance:vec3(0);
+    origin=vec4(point+normal*(dot(normal,toward)<0?-0.04:0.04),directional?3.402823466e38:max(0.0,distance-0.04));
+    direction=vec4(toward,0.001);
+}
+float visible(vec3 position,vec3 normal,vec3 direction,float distance) {
+    rayQueryEXT q;rayQueryInitializeEXT(q,scene,gl_RayFlagsOpaqueEXT|gl_RayFlagsTerminateOnFirstHitEXT,3,
+        position+normal*(dot(normal,direction)<0?-0.04:0.04),0.001,direction,distance);
+    while (rayQueryProceedEXT(q)) {}
+    return rayQueryGetIntersectionTypeEXT(q,true)==gl_RayQueryCommittedIntersectionNoneEXT?1:0;
+}
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Work { uvec4 command; };
+void main() {
+    uint index=gl_GlobalInvocationID.x;if (index>=p.count) return;
+    if(p.work!=0ul && uint64_t(index)>=uint64_t(Work(p.work).command.w)*max(p.work_scale,1u))return;
+    if (p.effect==9u) {
+        LayerHeader header=LayerHeader(p.lights-32ul);
+        if (header.capacity>0u) {
+            RtMaterialLayers layers=rtLayers(p.materials,index/header.capacity,header.capacity);
+            uint ordinal=index%header.capacity;
+            if (ordinal<min(layers.header.x,header.capacity)) layers.values[ordinal].local_light=vec4(0);
+        }
+        return;
+    }
+    if (p.effect==5u || p.effect==7u) {
+        LayerHeader header=LayerHeader(p.lights-32ul);LightHeader materialHeader=LightHeader(p.lights-16ul);
+        Ray ray;ray.origin=ray.direction=ray.dx_origin=ray.dx_direction=ray.dy_origin=ray.dy_direction=vec4(0);ray.identity=uvec4(0);
+        if (header.capacity>0u) {
+            uint receiver=index/header.capacity,ordinal=index%header.capacity;
+            RtMaterialLayers layers=rtLayers(p.materials,receiver,header.capacity);
+            if (layers.header.y==0u && ordinal<min(layers.header.x,header.capacity)) {
+                RtMaterialLayer layer=layers.values[ordinal];float distance=uintBitsToFloat(layer.identity.x);
+                Result hit=Hits(p.hits).values[receiver];Ray source=Rays(p.rays).values[receiver];
+                if (layer.identity.y<materialHeader.count && (hit.state.x==0u || distance<hit.position.w) &&
+                    ((Geometries(materialHeader.geometry).values[layer.identity.y].flags>>(p.effect==5u?26u:8u))&63u)!=0u) {
+                    vec3 normal=layer.normal_shadow.xyz,point=source.origin.xyz+source.direction.xyz*distance;
+                    if (finite3(normal) && dot(normal,normal)>0.0 && finite3(point) && (p.effect==7u || dot(p.material.xyz,p.material.xyz)>0.0)) {
+                        vec3 sun=p.effect==5u?normalize(p.material.xyz):vec3(0,0,1),axis=abs(sun.z)<0.95?vec3(0,0,1):vec3(1,0,0);
+                        vec3 u=normalize(cross(axis,sun)),v=cross(sun,u);
+                        vec2 disk=p.effect==5u && p.light_count>1u?rt_disk(p.samples-1u,p.light_count)*p.material.w:vec2(0);
+                        RtLight light;
+                        if (p.effect==5u) { light.position=vec4(0);light.direction=vec4(-normalize(sun+u*disk.x+v*disk.y),0); }
+                        else light=Lights(p.lights).values[p.samples-1u];
+                        lightRay(light,point,normal,ray.origin,ray.direction);
+                        lightRay(light,planePoint(source.dx_origin.xyz,source.dx_direction.xyz,point,normal),normal,ray.dx_origin,ray.dx_direction);
+                        lightRay(light,planePoint(source.dy_origin.xyz,source.dy_direction.xyz,point,normal),normal,ray.dy_origin,ray.dy_direction);
+                        ray.identity=uvec4(source.identity.x,1u,receiver,ordinal);
+                        if (p.effect==5u && p.samples==1u) layers.values[ordinal].normal_shadow.w=0.0;
+                    } else atomicOr(layers.header.z,1u);
+                }
+            }
+        }
+        ShadowRays(p.results).values[index]=ray;return;
+    }
+    if (p.effect==6u || p.effect==8u) {
+        Ray ray=Rays(p.rays).values[index];if (ray.identity.y==0u) return;
+        LayerHeader header=LayerHeader(p.lights-32ul);LightHeader materialHeader=LightHeader(p.lights-16ul);
+        RtMaterialLayers layers=rtLayers(p.materials,ray.identity.z,header.capacity&0x7fffffffu);
+        float visibility=Hits(p.hits).values[index].state.x==0u?
+            rtLayerTransmission(header.address,header.capacity,index,materialHeader.geometry,uint(materialHeader.count)):0.0;
+        if (Hits(p.hits).values[index].state.x==3u) visibility=-1.0;
+        if (p.effect==8u) {
+            RtMaterialLayer layer=layers.values[ray.identity.w];
+            if (visibility<0.0 || !finite3(layer.surface.xyz) || !(dot(layer.surface.xyz,layer.surface.xyz)>0.0) ||
+                isnan(layer.surface.w) || isinf(layer.surface.w)) {
+                atomicOr(layers.header.z,1u);layers.values[ray.identity.w].local_light=vec4(-1);return;
+            }
+            if (layer.local_light.w<0.0) return;
+            Ray source=Rays(p.receivers).values[ray.identity.z];
+            vec3 point=source.origin.xyz+source.direction.xyz*uintBitsToFloat(layer.identity.x);
+            vec3 normal=normalize(rotate(layer.surface.xyz));
+            RtLight light=Lights(p.lights).values[p.samples-1u];
+            vec3 delta=light.position.xyz-point;float distance=length(delta);
+            if (!(distance>0.0)) return;
+            vec3 incoming=delta/distance;float falloff=clamp(1.0-distance*light.cone.x,0.0,1.0);
+            if (light.position.w==4.0) falloff*=clamp(dot(incoming,light.direction.xyz)-light.cone.z,0.0,1.0)*light.cone.w;
+            float attenuation=falloff>0.0?pow(falloff,light.cone.y):0.0;
+            vec3 halfVector=incoming-source.direction.xyz;float halfLength=length(halfVector);
+            float highlight=halfLength>0.0?pow(max(dot(normal,halfVector/halfLength),0.0),clamp(layer.surface.w*100.0,2.0,80.0)):0.0;
+            vec4 contribution=vec4(max(dot(normal,incoming),0.0)*light.radiance.rgb,highlight*light.radiance.w)*(attenuation*visibility);
+            if (!finite3(contribution.rgb) || isnan(contribution.a) || isinf(contribution.a)) {
+                atomicOr(layers.header.z,1u);layers.values[ray.identity.w].local_light=vec4(-1);
+            } else layers.values[ray.identity.w].local_light+=contribution;
+            return;
+        }
+        float previous=layers.values[ray.identity.w].normal_shadow.w;
+        float value=visibility<0.0 || previous<0.0?-1.0:previous+visibility/float(p.light_count);
+        if (value<0.0) atomicOr(layers.header.z,1u);
+        else if (p.samples==p.light_count) value=clamp(value*p.worldRow0.w+p.worldRow1.w,0.0,1.0);
+        layers.values[ray.identity.w].normal_shadow.w=value;return;
+    }
+    if (p.effect==3) {
+        Result hit=Hits(p.hits).values[index];Ray source=Rays(p.rays).values[index],ray;
+        ray.origin=ray.direction=ray.dx_origin=ray.dx_direction=ray.dy_origin=ray.dy_direction=vec4(0);
+        ray.identity=source.identity;
+        // A merged emitter was already resolved, and the final bounce
+        // passes over its zero range. It needs no second set of shadows.
+        if (source.origin.w==0) { ShadowRays(p.results).values[index]=ray;return; }
+        uint which=p.samples-1,reaching;
+        if ((uint(p.material.w)&32u)!=0u && which==2u && hit.state.x==1) which=chosenLight(hit.position.xyz,source.identity,reaching);
+        if (which!=0xffffffffu && hit.state.x==1 && finite3(hit.normal.xyz) && dot(hit.normal.xyz,hit.normal.xyz)>0) {
+            RtLight light=Lights(p.lights).values[which];vec3 normal=normalize(hit.normal.xyz);
+            // A point or spot light whose range ends before the hit gives it nothing, shadowed or not: no ray.
+            // (Measured on East Gate Plain: two lamps far behind cost 4 and 5 ms of cut-out traversal a frame.)
+            if (lightReaches(light,hit.position.xyz)) {
+                lightRay(light,hit.position.xyz,normal,ray.origin,ray.direction);
+                if (hitNeedsShadow(hit,source.direction.xyz,light,ray.direction.xyz)) {
+                    lightRay(light,planePoint(source.dx_origin.xyz,source.dx_direction.xyz,hit.position.xyz,normal),normal,ray.dx_origin,ray.dx_direction);
+                    lightRay(light,planePoint(source.dy_origin.xyz,source.dy_direction.xyz,hit.position.xyz,normal),normal,ray.dy_origin,ray.dy_direction);
+                } else ray.origin=ray.direction=vec4(0);
+            }
+        }
+        ShadowRays(p.results).values[index]=ray;return;
+    }
+    if (p.effect==4) {
+        float transmission=1;
+        if ((uint(p.material.w)&8u)!=0u) {
+            LayerHeader header=LayerHeader(p.lights-32ul);LightHeader materialsHeader=LightHeader(p.lights-16ul);
+            transmission=rtLayerTransmission(header.address,header.capacity,index,materialsHeader.geometry,uint(materialsHeader.count));
+        }
+        Visibility(visibilityAddress()).values[(p.samples-1)*p.count+index]=Hits(p.hits).values[index].state.x==0?transmission:0;return;
+    }
+    if (p.effect==2) {
+        RtLighting value;value.reflection=vec4(0,0,0,(p.samples&1)!=0?1:0);
+        value.diffuseBounce=vec4(0,0,0,(p.samples&2)!=0?1:0);value.emissive=vec4(0);value.visibility=value.diffuseBounce;
+        value.localDirect=vec4(0);
+        Results(p.results).values[index]=value;return;
+    }
+    RtReceiver receiver=Receivers(p.receivers).values[index];if (receiver.position.w==0) return;
+    Ray ray=Rays(p.rays).values[index];Result hit=Hits(p.hits).values[index];
+    // Path mode: this pixel traces another path kind this frame (rt_native_rays.comp).
+    if (ray.origin.w==0) return;
+    uint effect=ray.identity.y;
+    float specularWeight=effect==0?rtSpecularWeight(receiver.normal.xyz,receiver.view.xyz,ray.direction.xyz,receiver.specular.w,receiver.normal.w!=0):1;
+    bool replace=(uint(p.material.w)&(1u<<19))!=0u;
+    if (replace && effect==0)
+        specularWeight=ptG1(max(dot(receiver.normal.xyz,ray.direction.xyz),0),
+            ptSlope(receiver.specular.w,receiver.normal.w!=0));
+    if (effect==0 && specularWeight==0) return;
+    vec3 radiance=vec3(0);bool complete=true;
+    if (hit.state.x==0) {
+        // Same native environment orientation as the primary composition path.
+        vec3 viewDirection=inverseRotate(ray.direction.xyz);
+        bool probe=effect==0u && (uint(p.material.w)&(1u<<18))!=0u;
+        radiance=p.sky!=0ul && !probe?skyRadiance(ray.direction.xyz,viewDirection):
+            replace && !probe?vec3(0):textureLod(environment,-viewDirection.xy*0.5+0.5,0).rgb;
+    } else if (hit.state.x==1) {
+        Material native=Materials(p.materials).values[hit.state.z*((uint(p.material.w)&16u)!=0u?1u:4u)];
+        // A discarded candidate needs another traversal step; never call it an
+        // opaque surface or make it illuminate the world.
+        if (native.flags.x==0) complete=false;
+        else {
+            vec4 albedo=uintBitsToFloat(native.target[3]),specular=uintBitsToFloat(native.target[1]);
+            vec2 xy=uintBitsToFloat(native.target[2]).xy;
+            vec3 geometric=hit.normal.xyz;if (dot(geometric,ray.direction.xyz)>0) geometric=-geometric;
+            vec3 normal=hitNormal(xy,geometric);
+            vec3 linear=pow(abs(albedo.rgb),vec3(p.material.x)),diffuse=linear*(1-albedo.a);
+            bool wrapped=(native.target[0].x&24u)==16u;
+            uint lightingClass=hitLightingClass(hit.hit.identity);
+            if ((lightingClass&1u)==0u) complete=false;
+            bool halfVector=(lightingClass&2u)!=0u,special=(lightingClass&4u)!=0u;
+            // Native direct highlights share the non-emissive surface weight.
+            // Specular alpha controls environment reflection, not direct light.
+            vec3 spec=pow(abs(specular.rgb),vec3(p.material.x));
+            if (!replace && !special) spec+=clamp(dot(spec,vec3(10)),0,1)*p.material.y;
+            spec*=1-albedo.a;
+            float rawGloss=uintBitsToFloat(native.target[4]).a;
+            float gloss=clamp(max(rawGloss,p.material.z),0,1);
+            gloss=halfVector?exp2(gloss*12):gloss*100;
+            radiance=effect==1 && (uint(p.material.w)&2)!=0?vec3(0):linear*albedo.a;
+            // Same 1 + 2.5 emission as the primary visible surface, including off-screen hits.
+            uint controls=uint(p.material.w);
+            uint emission=(controls>>8)&1023u;
+            if (emission!=0u) radiance*=float(emission-1u)*0.01;
+            else if ((controls&64u)!=0u) radiance*=3.5;
+            // One optional cosine-weighted continuation from a material hit
+            // to the captured sky. An opaque blocker ends it with zero energy.
+            if ((controls&128u)!=0u && p.sky!=0ul) {
+                uint seed=ray.identity.z^floatBitsToUint(receiver.view.w)*0x9e3779b9u;
+                seed^=seed>>16;seed*=0x7feb352du;seed^=seed>>15;seed*=0x846ca68bu;seed^=seed>>16;
+                vec3 tangent=normalize(cross(abs(normal.z)<0.95?vec3(0,0,1):vec3(1,0,0),normal));
+                vec3 wi=rt_hemisphere(seed&65535u,65536u,normal,tangent,cross(normal,tangent));
+                if (dot(wi,geometric)>0 && visible(hit.position.xyz,geometric,wi,3.402823466e38)>0)
+                    radiance+=diffuse*skyRadiance(wi,inverseRotate(wi));
+            }
+            // At the last diffuse hit estimate incident daylight from the
+            // projected fraction of the sky hemisphere. A depth-two path
+            // instead samples visibility explicitly above. Respect the sky
+            // selector, material albedo and the animated environment tint.
+            if (replace && effect==1 && (controls&128u)==0u && ((controls>>20)&3u)==0u && p.light_count>=2u) {
+                vec3 skylight=Lights(p.lights).values[1].radiance.rgb;
+                float openSky=0.5+0.5*clamp(normal.y,-1,1);
+                if (finite3(skylight)) radiance+=diffuse*max(skylight,vec3(0))*openSky;
+            }
+            bool sampledLights=(uint(p.material.w)&32u)!=0u;uint reaching=0,chosen=0xffffffffu;
+            if (sampledLights) chosen=chosenLight(hit.position.xyz,ray.identity,reaching);
+            for (uint i=0;i<p.light_count;i++) {
+                if (replace && i==1u) continue; // unshadowed fill directional
+                if (sampledLights && i>=2u && i!=chosen) continue;
+                float pick=sampledLights && i>=2u?float(reaching):1.0;uint slot=sampledLights && i>=2u?2u:i;
+                RtLight light=Lights(p.lights).values[i];bool directional=light.position.w==0;
+                vec3 delta=directional?-light.direction.xyz:light.position.xyz-hit.position.xyz;
+                float distance=length(delta);if (!(distance>0)) continue;
+                vec3 incoming=delta/distance;float signedCosine=dot(normal,incoming),cosine=clamp(signedCosine,0,1);
+                bool nativeLocal=light.position.w==3 || light.position.w==4;
+                float attenuation=directional?1:1/max(distance*distance,light.radiance.w*light.radiance.w);
+                if (light.position.w==2) attenuation*=smoothstep(light.cone.y,light.cone.x,dot(-incoming,light.direction.xyz));
+                if (nativeLocal) {
+                    float falloff=clamp(1-distance*light.cone.x,0,1);
+                    if (light.position.w==4) falloff*=clamp(dot(incoming,light.direction.xyz)-light.cone.z,0,1)*light.cone.w;
+                    attenuation=falloff>0?pow(falloff,light.cone.y):0;
+                }
+                float lobe=pow(max(dot(reflect(-incoming,normal),-ray.direction.xyz),0),gloss)*(directional?light.radiance.w:1);
+                if (directional && halfVector) {
+                    vec3 sum=incoming-ray.direction.xyz;float length2=dot(sum,sum);lobe=0;
+                    if (length2>0) {
+                        vec3 h=sum*inversesqrt(length2);float hl=dot(h,incoming);
+                        if (hl>0) lobe=clamp((gloss+1)*pow(max(dot(normal,h),0),gloss)*cosine/(16*hl),0,1)*light.radiance.w;
+                    }
+                }
+                float visibility=(uint(p.material.w)&1)!=0?Visibility(visibilityAddress()).values[slot*p.count+index]:
+                    visible(hit.position.xyz,geometric,incoming,directional?3.402823466e38:max(0.001,distance-0.04));
+                if (visibility<0) { complete=false;visibility=0; }
+                if (replace) {
+                    vec3 f0=ptReflectance(pow(abs(specular.rgb),vec3(p.material.x)),gloss,halfVector);
+                    vec3 litDiffuse=diffuse*(1-f0);
+                    vec3 brdf=ptBRDF(normal,-ray.direction.xyz,incoming,litDiffuse,f0,
+                        ptLightSlope(gloss,halfVector),
+                        (directional?ptSunSpecular(light.radiance.w):max(0,light.radiance.w))*(1-albedo.a));
+                    if (special && directional)
+                        brdf+=litDiffuse*(clamp(signedCosine*0.5+0.5,0,1)-cosine)*clamp(specular.a,0,1);
+                    radiance+=brdf*light.radiance.rgb*(attenuation*visibility*pick*(nativeLocal?2:1));
+                } else if (nativeLocal) {
+                    vec3 halfVector=incoming-ray.direction.xyz;
+                    float halfLength=length(halfVector);
+                    float highlight=halfLength>0?pow(max(dot(normal,halfVector/halfLength),0),clamp(rawGloss*100,2,80)):0;
+                    if (wrapped) cosine=mix(cosine,max(min(signedCosine*0.5+0.5,1),light.direction.w),specular.a);
+                    // The native local-light accumulation stores coloured
+                    // diffuse RGB and a separate achromatic highlight in A.
+                    radiance+=(diffuse*cosine*light.radiance.rgb+spec*highlight*light.radiance.w)*(2*attenuation*visibility*pick);
+                } else {
+                    float illumination=cosine*visibility;
+                    if (directional && wrapped) illumination=mix(illumination,
+                        max(min(signedCosine*0.5+0.5,1),light.cone.x)*(visibility*0.75+0.25),specular.a*light.direction.w);
+                    radiance+=(diffuse*illumination+spec*lobe*visibility)*light.radiance.rgb*(attenuation*pick);
+                }
+            }
+        }
+    } else if (hit.state.x==2) {
+        // An occluder whose material was not captured. For a diffuse path it
+        // is a surface that returns no light (a reflection of it is dark): a pixel whose rays keep ending
+        // on such geometry (the parts of a Skell around it) must still get a
+        // sample every frame, or it never accumulates and stays unlit.
+    } else complete=false;
+    if ((uint(p.material.w)&8u)!=0u) {
+        LayerHeader header=LayerHeader(p.lights-32ul);
+        LightHeader materialsHeader=LightHeader(p.lights-16ul);
+        RtMaterialLayers layers=rtLayers(header.address,index,header.capacity);
+        if (layers.header.y!=0u || layers.header.z!=0u || layers.header.x>header.capacity) complete=false;
+        else {
+            rtLayerSort(layers);vec4 composite=vec4(radiance,1);
+            for (uint i=0u;i<layers.header.x;i++) {
+                RtMaterialLayer layer=layers.values[i];float distance=uintBitsToFloat(layer.identity.x);
+                if (hit.state.x!=0u && distance>=hit.position.w) continue;
+                if (layer.identity.y>=materialsHeader.count) { complete=false;continue; }
+                Geometry material=Geometries(materialsHeader.geometry).values[layer.identity.y];
+                // The area-light sampler estimates this additive source once.
+                // Keep it in reflections and when direct emission sampling is off.
+                if (effect==1 && (uint(p.material.w)&2u)!=0u && (material.flags&32u)!=0u) continue;
+                composite=rtBlend(material.blend,material.blend_constant,layer.colour,composite,layer.secondary);
+            }
+            radiance=composite.rgb;
+        }
+    }
+    if (!finite3(radiance)) { complete=false;radiance=vec3(0); }
+    vec3 weight=receiver.diffuse.rgb;
+    if (effect==0) weight=receiver.specular.rgb*specularWeight;
+    if (replace && effect==0) {
+        float vh=sqrt(clamp(0.5+0.5*dot(receiver.view.xyz,ray.direction.xyz),0,1));
+        weight=ptFresnel(receiver.specular.rgb,vh)*specularWeight;
+    }
+    Results accumulation=Results(p.results);vec4 contribution=vec4(radiance*weight/float(max(p.samples,1)),complete?1:0);
+    if (effect==0) { accumulation.values[index].reflection.rgb+=contribution.rgb;accumulation.values[index].reflection.a*=contribution.a; }
+    else {
+        accumulation.values[index].diffuseBounce.rgb+=contribution.rgb;accumulation.values[index].diffuseBounce.a*=contribution.a;
+        // Retain incident radiance for the native bloom proxy, including on
+        // black diffuse surfaces where dividing the weighted result is invalid.
+        accumulation.values[index].visibility.rgb+=radiance/float(max(p.samples,1));
+        accumulation.values[index].visibility.a*=contribution.a;
+    }
+}

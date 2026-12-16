@@ -1,0 +1,250 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_NV_compute_shader_derivatives : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_memory_scope_semantics : require
+#include "rt_geometry_indices.glsl"
+#include "rt_material_geometry.glsl"
+#ifdef RT_NATIVE_VERTEX
+#define Words FetchWords
+#define Inputs FetchInputs
+#include "rt_vertex_fetch.glsl"
+#undef Inputs
+#undef Words
+uvec4 rt_vertex_inputs[34];
+uvec4 rt_vertex_outputs[33];
+shared uvec4 colour_vertices[8][3][33];
+void rt_evaluate_vertex() { rt_vertex_outputs[32]=rt_vertex_inputs[0]; }
+#endif
+#ifndef RT_COLOUR_ROWS
+#define RT_COLOUR_ROWS 128
+#endif
+layout(local_size_x=2,local_size_y=2,local_size_z=8,derivative_group_quadsNV) in;
+// Specialize preparation to the native program's actual input interface.
+#ifdef RT_BANK_INPUT_MASKS
+#include "rt_bank_input_masks.glsl"
+uint rt_input_mask;
+#else
+layout(constant_id=1480800257) const uint rt_input_mask=0xffffffffu;
+#endif
+// Helpers still evaluate derivatives; only the center is consumed downstream.
+// Four-lane storage remains the default for legacy consumers and validation.
+layout(constant_id=1480800258) const uint rt_output_stride=0u;
+struct Hit { vec4 barycentrics[4];uvec4 identity; };
+struct VertexOutput { uvec4 attributes[32];vec4 position; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Geometries { Geometry values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Hits { Hit values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer ClipVertices { vec4 positions[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer VertexOutputs { VertexOutput data[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer VaryingWords { uint words[]; };
+// These shared symbols link to the exact original material evaluator.
+struct Inputs { uvec4 values[32][34]; };
+struct Outputs { uvec4 values[32][9]; };
+shared Inputs inputs;
+shared Outputs outputs;
+uvec3 rt_group;
+uint rt_local;
+uint rt_resource_index;
+#ifdef RT_MATERIAL_BANK_COUNT
+uint rt_program;
+layout(constant_id=1480800259) const uint rt_bank_count=RT_MATERIAL_BANK_COUNT;
+#endif
+void rt_evaluate() { outputs.values[rt_group.x*4+rt_local][8]=uvec4(0); }
+layout(set=2,binding=0,std430) readonly buffer Context {
+    uint64_t geometry,hits,vertex_outputs;
+    uint capacity,geometry_count,output_stride,reserved;
+#ifdef RT_BANK_RUNTIME_MAPPING
+    uint64_t programs;
+    uint64_t vertex_cache;
+    uint vertex_cache_slots,vertex_cache_reserved;
+#endif
+} p;
+#if defined(RT_NATIVE_VERTEX) && defined(RT_BANK_RUNTIME_MAPPING)
+// Entries are immutable once published. A pass clears the cache only after
+// preceding GPU consumers finish. Contention/collisions never spin or wait:
+// the caller immediately executes the exact original native vertex shader.
+struct CachedVertex { uvec4 state;uvec4 key;uvec4 value[33]; };
+layout(buffer_reference,std430,buffer_reference_align=16) coherent buffer VertexCache { CachedVertex entries[]; };
+uint vertex_cache_find(uvec4 key,out bool found) {
+    found=false;
+    if(p.vertex_cache==0ul || p.vertex_cache_slots==0u)return 0xffffffffu;
+    uint hash=key.x*0x9e3779b9u ^ key.y*0x85ebca6bu ^ key.z*0xc2b2ae35u ^ key.w*0x27d4eb2fu;
+    hash^=hash>>16;hash*=0x7feb352du;hash^=hash>>15;
+    uint slot=hash%p.vertex_cache_slots;
+    VertexCache cache=VertexCache(p.vertex_cache);
+    uint state=atomicLoad(cache.entries[slot].state.x,gl_ScopeDevice,gl_StorageSemanticsBuffer,gl_SemanticsAcquire);
+    if(state==2u && all(equal(cache.entries[slot].key,key))) {
+        for(uint j=0;j<33;j++)colour_vertices[rt_group.x][rt_local][j]=cache.entries[slot].value[j];
+        found=true;
+    } else if(state==0u && atomicCompSwap(cache.entries[slot].state.x,0u,1u,
+        gl_ScopeDevice,gl_StorageSemanticsNone,gl_SemanticsRelaxed,
+        gl_StorageSemanticsNone,gl_SemanticsRelaxed)==0u) {
+        cache.entries[slot].key=key;return slot;
+    }
+    return 0xffffffffu;
+}
+void vertex_cache_publish(uint slot) {
+    if(slot==0xffffffffu)return;
+    VertexCache cache=VertexCache(p.vertex_cache);
+    for(uint j=0;j<33;j++)cache.entries[slot].value[j]=rt_vertex_outputs[j];
+    atomicStore(cache.entries[slot].state.x,2u,gl_ScopeDevice,gl_StorageSemanticsBuffer,gl_SemanticsRelease);
+}
+#endif
+#ifdef RT_BANK_RUNTIME_MAPPING
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer NativePrograms { uint values[]; };
+#endif
+uint output_stride(){return rt_output_stride!=0u?rt_output_stride:p.output_stride;}
+layout(set=2,binding=1,std430) writeonly buffer FinalOutputs { uvec4 values[][9]; } final_outputs;
+layout(set=2,binding=2,std430) readonly buffer Commands { uint words[]; } commands;
+layout(push_constant) uniform Push { uint batch,indexed; } pc;
+bool finite4(vec4 value) { return !any(isnan(value)) && !any(isinf(value)); }
+void gather(uint index,uint hit_index,uint lane,uint input_mask) {
+    Hit hit=Hits(p.hits).values[hit_index];
+    if(hit.identity.x>=p.geometry_count)return;
+    Geometry geometry=Geometries(p.geometry).values[hit.identity.x];uint first=hit.identity.y;
+    uvec3 triangle_indices;
+    bool evaluate=geometry.vertex_source!=0ul;
+    if(geometry.provoking>2 || geometry.stride<4 || geometry.stride%4!=0)return;
+    if(evaluate) {
+#ifndef RT_NATIVE_VERTEX
+        if(p.vertex_outputs==0ul)return;
+        geometry.varyings=p.vertex_outputs+uint64_t(hit_index)*3ul*528ul;
+#endif
+        geometry.stride=528;triangle_indices=uvec3(0,1,2);
+    } else if(geometry.clip==0ul || geometry.varyings==0ul ||
+        !rt_triangle_indices(geometry.indices,geometry.index_count,geometry.vertices,first,triangle_indices))return;
+    vec3 bary=hit.barycentrics[lane].xyz;
+    if(!finite4(vec4(bary,1)) || abs(bary.x+bary.y+bary.z)<1e-20)return;
+    bary/=bary.x+bary.y+bary.z;
+    ClipVertices clip=ClipVertices(geometry.clip);
+    VaryingWords attributes=VaryingWords(geometry.varyings);
+    vec4 a,b,c;
+    if(evaluate) {
+#ifdef RT_NATIVE_VERTEX
+        a=uintBitsToFloat(colour_vertices[rt_group.x][0][32]);
+        b=uintBitsToFloat(colour_vertices[rt_group.x][1][32]);
+        c=uintBitsToFloat(colour_vertices[rt_group.x][2][32]);
+#else
+        VertexOutputs vertices=VertexOutputs(geometry.varyings);
+        a=vertices.data[0].position;b=vertices.data[1].position;c=vertices.data[2].position;
+#endif
+    } else {a=clip.positions[triangle_indices.x];b=clip.positions[triangle_indices.y];c=clip.positions[triangle_indices.z];}
+    vec4 position=a*bary.x+b*bary.y+c*bary.z;
+    if(!finite4(position) || position.w==0)return;
+    vec3 screen_bary=bary*vec3(a.w,b.w,c.w)/position.w;
+    [[unroll]] for(uint location=0;location<32;location++) [[unroll]] for(uint component=0;component<4;component++) {
+        if((input_mask&(1u<<location))==0u)continue;
+        uint mode=geometry.modes[location][component],offset=geometry.offsets[location][component];
+        if(mode==0xffffffffu)continue;
+        if(offset%4!=0 || offset>geometry.stride-4)return;
+        uint at=offset/4,step=geometry.stride/4,value;
+        uvec3 bits;
+#ifdef RT_NATIVE_VERTEX
+        if(evaluate) {
+            if(at>=128)return;
+            bits=uvec3(colour_vertices[rt_group.x][0][at/4][at%4],colour_vertices[rt_group.x][1][at/4][at%4],colour_vertices[rt_group.x][2][at/4][at%4]);
+        } else
+#endif
+        bits=uvec3(attributes.words[at+triangle_indices.x*step],attributes.words[at+triangle_indices.y*step],attributes.words[at+triangle_indices.z*step]);
+        if((mode&1)!=0)value=bits[geometry.provoking];
+        else {
+            vec3 values=uintBitsToFloat(bits);
+            value=floatBitsToUint(dot(values,(mode&2)!=0?screen_bary:bary));
+        }
+        inputs.values[index][location][component]=value;
+    }
+    vec3 fragment=position.xyz/position.w*geometry.viewport_scale.xyz+geometry.viewport_bias.xyz;
+    inputs.values[index][32]=floatBitsToUint(vec4(fragment,1/position.w));
+    inputs.values[index][33]=uvec4(hit.identity.z,1,hit.identity.w,lane==0?0:1);
+}
+#ifdef RT_BANK_LINKED_PREPARE
+void rt_bank_gather(uint index,uint hit,uint lane) {
+    uint mask=rt_program;
+    gather(index,hit,lane,mask);
+}
+#endif
+bool select_hit(out uint hit) {
+    uint logical=gl_WorkGroupID.x*8u+gl_LocalInvocationID.z;
+    uint length=commands.words.length();
+    if(p.capacity>length/2u || pc.indexed==0u)return false;
+    uint jobs=length-p.capacity*2u;
+#if defined(RT_MATERIAL_BANK_COUNT) && !defined(RT_BANK_RUNTIME_MAPPING)
+    if(logical>=p.capacity)return false;
+    uint pair=jobs+logical*2u;
+    hit=commands.words[pair];rt_resource_index=commands.words[pair+1u];
+    if(hit>=p.capacity)return false;
+    rt_program=Hits(p.hits).values[hit].identity.x;
+    if(rt_program>=rt_bank_count)return false;
+#ifdef RT_BANK_INPUT_MASKS
+    rt_input_mask=rt_bank_masks[rt_program];
+#endif
+#else
+    if(pc.batch>=jobs/4u)return false;
+    uint count=commands.words[pc.batch*4u],first=commands.words[pc.batch*4u+3u];
+    if(logical>=count || first>p.capacity || logical>=p.capacity-first)return false;
+    uint pair=jobs+(first+logical)*2u;
+    hit=commands.words[pair];rt_resource_index=commands.words[pair+1u];
+#endif
+#ifdef RT_BANK_RUNTIME_MAPPING
+    if(p.programs==0ul || rt_resource_index>=p.reserved)return false;
+    rt_program=NativePrograms(p.programs).values[rt_resource_index];
+    if(rt_program>=rt_bank_count)return false;
+#else
+    if(rt_resource_index>=RT_COLOUR_ROWS)return false;
+#endif
+    uint stride=output_stride();
+    return (stride==1u || stride==4u) && hit<p.capacity && hit<final_outputs.values.length()/stride;
+}
+void main() {
+    uint index=gl_LocalInvocationIndex;
+    rt_group=uvec3(gl_LocalInvocationID.z,0,0);rt_local=index&3u;
+    for(uint i=0;i<34;i++)inputs.values[index][i]=uvec4(0);
+    for(uint i=0;i<9;i++)outputs.values[index][i]=uvec4(0);
+    uint hit=0;bool enabled=select_hit(hit);
+#ifdef RT_NATIVE_VERTEX
+    // The same quad evaluates its triangle's three original vertex invocations
+    // before interpolation. No per-hit vertex arrays or per-material commands.
+    // All lanes reach the barrier, including unused quads in the final group.
+    if(enabled) {
+        Hit native_hit=Hits(p.hits).values[hit];
+        if(native_hit.identity.x<p.geometry_count) {
+            Geometry geometry=Geometries(p.geometry).values[native_hit.identity.x];
+            if(geometry.vertex_source!=0ul && rt_local<3u) {
+                uint vertex=native_hit.identity.y+rt_local;
+                if(vertex>=native_hit.identity.y) {
+#ifdef RT_BANK_RUNTIME_MAPPING
+                    bool cached;uint slot=vertex_cache_find(uvec4(native_hit.identity.x,vertex,rt_resource_index,rt_program),cached);
+                    if(!cached) {
+#endif
+                    Input fetched=rt_fetch_vertex(Fetch(geometry.vertex_source),vertex);
+                    for(uint j=0;j<32;j++)rt_vertex_inputs[j]=fetched.attributes[j];
+                    rt_vertex_inputs[32]=fetched.indices;rt_vertex_inputs[33]=fetched.draw;
+                    rt_evaluate_vertex();
+                    for(uint j=0;j<33;j++)colour_vertices[rt_group.x][rt_local][j]=rt_vertex_outputs[j];
+#ifdef RT_BANK_RUNTIME_MAPPING
+                    vertex_cache_publish(slot);
+                    }
+#endif
+                } else for(uint j=0;j<33;j++)colour_vertices[rt_group.x][rt_local][j]=uvec4(0);
+            }
+        }
+    }
+    barrier();
+#endif
+    if(enabled) {
+#ifdef RT_BANK_LINKED_PREPARE
+        rt_bank_gather(index,hit,rt_local);
+#elif defined(RT_BANK_SPECIALIZED_PREPARE)
+        rt_bank_prepare(index,hit,rt_local);
+#else
+        gather(index,hit,rt_local,rt_input_mask);
+#endif
+    }
+    barrier();
+    if(enabled)rt_evaluate();
+    barrier();
+    uint stride=output_stride();
+    if(enabled && (stride==4u || rt_local==0u))for(uint i=0;i<9;i++)final_outputs.values[hit*stride+rt_local][i]=outputs.values[index][i];
+}

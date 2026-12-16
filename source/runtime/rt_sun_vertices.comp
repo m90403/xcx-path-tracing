@@ -1,0 +1,23 @@
+#version 460
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer Captured { vec4 clip[]; };
+layout(binding=1,std430) writeonly buffer Geometry { vec4 vertex[]; };
+layout(push_constant) uniform Parameters { mat4 inverseProjection; uint count; uint stable; } p;
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if (i>=p.count) return;
+    // The measured native perspective projection has clip.w = -view.z.
+    // Preserve that linear depth. Inverse projection's homogeneous W subtracts
+    // two large nearly equal floats; dividing by it displaces distant casters.
+    if (p.stable!=0) {
+        vec4 c=clip[i];
+        vec4 result=c.w!=0 && !any(isnan(c)) && !any(isinf(c)) ?
+            vec4(c.x*p.inverseProjection[0][0],c.y*p.inverseProjection[1][1],-c.w,1) : vec4(0);
+        vertex[i]=!any(isnan(result)) && !any(isinf(result)) ? result : vec4(0);
+        return;
+    }
+    vec4 v=p.inverseProjection*clip[i];
+    // The capture allocation is cleared: unfilled vertices form degenerate triangles.
+    vec4 result=(abs(v.w)>1e-10 && !any(isnan(v)) && !any(isinf(v))) ? vec4(v.xyz/v.w,1) : vec4(0);
+    vertex[i]=!any(isnan(result)) && !any(isinf(result)) ? result : vec4(0);
+}

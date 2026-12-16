@@ -1,0 +1,150 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "rt_hybrid_types.glsl"
+#include "rt_geometry_indices.glsl"
+#include "rt_material_geometry.glsl"
+#include "rt_material_layers.glsl"
+#include "rt_material_transmission.glsl"
+layout(local_size_x=64) in;
+struct Ray { vec4 origin,direction,dx_origin,dx_direction,dy_origin,dy_direction;uvec4 identity; };
+struct Hit { vec4 barycentrics[4];uvec4 identity; };
+struct Result { Hit hit;vec4 position,normal;uvec4 state; };
+struct Material { uvec4 target[8];uvec4 flags; };
+struct Emitter { uint64_t positions;uint stride,triangles,geometry,first_triangle;uvec2 pad;
+    uint64_t indices;uint vertices,index_count;vec4 model[3]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Emitters { Emitter values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Receivers { RtReceiver values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) buffer Rays { Ray values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Hits { Result values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Materials { Material values[]; };
+layout(buffer_reference,std430,buffer_reference_align=16) buffer Results { RtLighting values[]; };
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer Position { float x,y,z; };
+layout(push_constant) uniform Parameters {
+    uint64_t emitters,receivers,rays,hits,materials,results;
+    vec4 worldRow0,worldRow1,worldRow2;
+    uint count,emitter_count,total_triangles,sampleIndex;
+    uint samples,stage,first_pixel,gamma_bits;
+    uint64_t layers,geometry;
+    uint layer_capacity,geometry_count;uvec2 reserved;
+    uint64_t work;
+} p;
+uint hash(uint x) { x^=x>>16;x*=0x7feb352du;x^=x>>15;x*=0x846ca68bu;return x^(x>>16); }
+#include "rt_path_schedule.glsl"
+uint random(inout uint state) { state=hash(state+0x9e3779b9u);return state; }
+float unitSample(inout uint state) { return (float(random(state)>>8)+0.5)/16777216.0; }
+vec3 vertex(Emitter e,uint index) {
+    Position v=Position(e.positions+uint64_t(index)*uint64_t(e.stride));vec3 a=vec3(v.x,v.y,v.z);
+    if ((e.pad.x&1)!=0) a=vec3(dot(e.model[0],vec4(a,1)),dot(e.model[1],vec4(a,1)),dot(e.model[2],vec4(a,1)));
+    return vec3(dot(p.worldRow0.xyz,a),dot(p.worldRow1.xyz,a),dot(p.worldRow2.xyz,a));
+}
+bool finite3(vec3 v) { return !any(isnan(v)) && !any(isinf(v)); }
+layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Work { uvec4 command; };
+void main() {
+    uint index=gl_GlobalInvocationID.x;if (index>=p.count) return;
+    if(p.work!=0ul && index>=Work(p.work).command.w)return;
+    RtReceiver receiver=Receivers(p.receivers).values[index];
+    // Path mode with the top bit of samples set: the emitter kind shares the
+    // first active pass's ray list and traversal. Stage 0 then writes only the
+    // pixels of the emitter kind and stage 1 resolves only those, and clears
+    // their rays so that the bounce stage after it passes them over.
+    uint firstKind=(p.reserved.x>>1)&1u;
+    uint linear=(p.reserved.x&1u)!=0u?floatBitsToUint(receiver.view.w):p.first_pixel+index,kinds=(p.samples>>16)&3u;
+    // Bit 18: half rate, with the screen width in bits 19 to 30.
+    uint halfWidth=(p.samples&0x40000u)!=0u?(p.samples>>19)&0xfffu:0u;
+    bool merged=(p.samples>>31)!=0u;
+    if (merged && rtPathKind(linear,p.sampleIndex,kinds,halfWidth,firstKind)!=2u) return;
+    if (p.stage==0) {
+        Ray ray;ray.origin=ray.direction=ray.dx_origin=ray.dx_direction=ray.dy_origin=ray.dy_direction=vec4(0);
+        ray.identity=uvec4(index,0xffffffffu,0xffffffffu,0);
+        if (receiver.position.w!=0 && p.total_triangles>0 && p.emitter_count>0 && (kinds<2u || rtPathKind(linear,p.sampleIndex,kinds,halfWidth,firstKind)==2u)) {
+            uint state=hash(linear)^hash(p.sampleIndex+0x59f111f1u),selected;
+            // Rejection removes the modulo bias without an arbitrary retry cap.
+            uint threshold=(-p.total_triangles)%p.total_triangles;
+            do { selected=random(state); } while (selected<threshold);
+            selected%=p.total_triangles;
+            uint low=0,high=p.emitter_count;
+            while (low<high) { uint middle=low+(high-low)/2;if (Emitters(p.emitters).values[middle].first_triangle<=selected) low=middle+1;else high=middle; }
+            if (low>0) {
+                Emitter e=Emitters(p.emitters).values[low-1];uint triangle=selected-e.first_triangle;
+                uvec3 triangle_indices;
+                if (triangle<e.triangles && rt_triangle_indices(e.indices,e.index_count,e.vertices,triangle*3,triangle_indices)) {
+                    vec3 a=vertex(e,triangle_indices.x),b=vertex(e,triangle_indices.y),c=vertex(e,triangle_indices.z);
+                    float u=sqrt(unitSample(state)),v=unitSample(state);
+                    vec3 point=a*(1-u)+b*(u*(1-v))+c*(u*v),normal=cross(b-a,c-a);
+                    float twiceArea=length(normal);
+                    vec3 origin=receiver.position.xyz+receiver.normal.xyz*0.04,delta=point-origin;
+                    float distance=length(delta);
+                    if (distance>0.001 && twiceArea>0 && finite3(delta) && !isinf(twiceArea)) {
+                        vec3 direction=delta/distance;
+                        float weight=max(dot(receiver.normal.xyz,direction),0)*abs(dot(normal/twiceArea,-direction))*
+                            (0.5*twiceArea)*float(p.total_triangles)/(RT_PI*distance*distance);
+                        // Zero remains a valid black sample from the initialized
+                        // result. A transparent-layer overflow still needs the
+                        // original path to invalidate its sample as before.
+                        if (!isnan(weight) && !isinf(weight) && (weight>0 || p.layers!=0ul)) {
+                            ray.origin=vec4(origin,distance+max(0.001,distance*0.000002));
+                            ray.direction=vec4(direction,0.001);
+                            // Light-point sampling has a fixed material location:
+                            // helper lanes evaluate that same point at full detail.
+                            ray.dx_origin=ray.dy_origin=ray.origin;ray.dx_direction=ray.dy_direction=ray.direction;
+                            ray.dx_origin.w=distance;
+                            ray.dy_origin.w=uintBitsToFloat(e.pad.y);
+                            ray.dy_direction.w=uintBitsToFloat(e.pad.x&2u);
+                            ray.identity=uvec4(index,e.geometry,triangle*3,floatBitsToUint(weight));
+                        }
+                    }
+                }
+            }
+        }
+        Rays(p.rays).values[index]=ray;return;
+    }
+    if (receiver.position.w==0) return;
+    Ray ray=Rays(p.rays).values[index];Result hit=Hits(p.hits).values[index];
+    if (merged) Rays(p.rays).values[index].origin.w=0;
+    float sampledDistance=ray.dx_origin.w,tolerance=max(0.001,sampledDistance*0.000002);
+    if (!(sampledDistance>0)) return;
+    vec3 emission=vec3(0);
+    if ((floatBitsToUint(ray.dy_direction.w)&2u)!=0u) {
+        if (p.layers==0ul || ray.identity.y>=p.geometry_count) return;
+        if (hit.state.x!=0u && hit.position.w<sampledDistance-tolerance) return;
+        RtMaterialLayers layers=rtLayers(p.layers,index,p.layer_capacity);
+        if (layers.header.y!=0u || layers.header.x>p.layer_capacity) {
+            Results(p.results).values[index].diffuseBounce.a=0;return;
+        }
+        Geometry geometry=RtTransmissionGeometry(p.geometry).values[ray.identity.y];
+        if ((geometry.flags&32u)==0u) return;
+        bool found=false;
+        for (uint i=0u;i<layers.header.x;i++) {
+            RtMaterialLayer layer=layers.values[i];
+            if (layer.identity.y!=ray.identity.y || layer.identity.z!=floatBitsToUint(ray.dy_origin.w) ||
+                abs(uintBitsToFloat(layer.identity.x)-sampledDistance)>tolerance) continue;
+            emission=rtBlend(geometry.blend,geometry.blend_constant,layer.colour,vec4(0,0,0,1),layer.secondary).rgb;
+            found=true;break;
+        }
+        if (!found) return;
+    } else {
+        if (hit.state.x!=1 || hit.hit.identity.x!=ray.identity.y || hit.hit.identity.y!=ray.identity.z) return;
+        // A repeated instance of the same mesh is not the sampled light point.
+        if (abs(hit.position.w-sampledDistance)>tolerance) return;
+        Material material=Materials(p.materials).values[hit.state.z*((p.reserved.y&1u)!=0u?1u:4u)];if (material.flags.x==0) return;
+        vec4 albedo=uintBitsToFloat(material.target[3]);
+        emission=pow(abs(albedo.rgb),vec3(uintBitsToFloat(p.gamma_bits)))*albedo.a;
+    }
+    vec3 transmission=rtLayerTransmissionRGB(p.layers,p.layer_capacity,index,p.geometry,p.geometry_count,sampledDistance-tolerance);
+    if (any(lessThan(transmission,vec3(0)))) {
+        Results(p.results).values[index].diffuseBounce.a=0;
+        return;
+    }
+    // Bit 0 selects the material stride. Bit 1 matches the dramatic hit shader.
+    if ((p.reserved.y>>2)!=0u) emission*=float((p.reserved.y>>2)-1u)*0.01;
+    else if ((p.reserved.y&2u)!=0u) emission*=3.5;
+    vec3 incident=emission*transmission*uintBitsToFloat(ray.identity.w)/float(max(p.samples&65535u,1u));
+    if (!finite3(incident)) return;
+    Results result=Results(p.results);
+    result.values[index].diffuseBounce.rgb+=incident*receiver.diffuse.rgb;
+    result.values[index].visibility.rgb+=incident;
+    // Separate area-light estimate when all path types run together.
+    result.values[index].emissive.rgb+=incident;
+}

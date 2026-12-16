@@ -1,0 +1,44 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#include "rt_sky_map.glsl"
+// Sky capture: once a frame, right before the game's tone mapping, the finished scene (lighting, sky dome,
+// clouds) is read at the pixels where the G-buffer holds no surface, and stored by world direction.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform sampler2D packedDepth;
+layout(binding=1) uniform sampler2D scene;
+layout(buffer_reference,std430,buffer_reference_align=16) buffer Sky { vec4 values[]; };
+layout(push_constant) uniform Parameters {
+    vec4 worldRow0,worldRow1,worldRow2;
+    vec4 projection; // inverse projection XY, frame number, unused
+    uint64_t sky;
+    uvec2 grid; // samples across and down
+    uvec2 offset; // this frame's position inside a grid cell, in 1/256 of a cell
+} p;
+void store(uint index,vec3 colour,float share,float frame) {
+    vec4 old=Sky(p.sky).values[index];
+    bool stale=old.w==0 || frame-old.w>RT_SKY_FRESH+RT_SKY_FADE || any(isnan(old.rgb)) || any(isinf(old.rgb));
+    Sky(p.sky).values[index]=vec4(stale?colour:mix(old.rgb,colour,share),frame);
+}
+void main() {
+    float frame=p.projection.z;
+    if (gl_GlobalInvocationID.xy==uvec2(0)) Sky(p.sky).values[RT_SKY_CLOCK]=vec4(frame);
+    if (any(greaterThanEqual(gl_GlobalInvocationID.xy,p.grid))) return;
+    vec2 uv=(vec2(gl_GlobalInvocationID.xy)+vec2(p.offset)/256.0)/vec2(p.grid);
+    float distance=dot(textureLod(packedDepth,uv,0).rgb,vec3(0.12451171875,31.875,8160));
+    // No surface: the cleared G-buffer (zero) or the far end of the packed range.
+    if ((distance>0.01 && distance<8000) || isnan(distance)) return;
+    vec3 colour=textureLod(scene,uv,0).rgb;
+    if (any(isnan(colour)) || any(isinf(colour)) || any(lessThan(colour,vec3(0)))) return;
+    vec2 ndc=uv*2-1;ndc.y=-ndc.y;
+    vec3 view=normalize(vec3(ndc*p.projection.xy,-1));
+    vec3 world=normalize(vec3(dot(p.worldRow0.xyz,view),dot(p.worldRow1.xyz,view),dot(p.worldRow2.xyz,view)));
+    vec2 o=rtSkyOctahedral(world);
+    uvec2 fine=min(uvec2(o*float(RT_SKY_SIDE)),uvec2(RT_SKY_SIDE-1u)),coarse=min(uvec2(o*float(RT_SKY_COARSE)),uvec2(RT_SKY_COARSE-1u));
+    // Several pixels reach one texel in a frame and write it without a lock: whichever write lands is a sample of
+    // the same patch of sky, and the running mean absorbs it.
+    store(fine.y*RT_SKY_SIDE+fine.x,colour,0.2,frame);
+    store(RT_SKY_COARSE_BASE+coarse.y*RT_SKY_COARSE+coarse.x,colour,0.02,frame);
+    store(RT_SKY_WHOLE,colour,0.002,frame);
+}
